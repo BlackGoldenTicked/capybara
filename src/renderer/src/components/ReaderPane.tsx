@@ -27,8 +27,8 @@ export function ReaderPane() {
   const [cleanHtml, setCleanHtml] = useState('')
   const bodyRef = useRef<HTMLDivElement>(null)
   const [activeId, setActiveId] = useState('')
-  // hover tooltip：当前 hover 的章节 id + 气泡应有的 top 像素
-  const [tip, setTip] = useState<{ id: string; top: number } | null>(null)
+  // 章节尺展开态：悬浮 / 聚焦时整列横条展开为文字
+  const [tocOpen, setTocOpen] = useState(false)
 
   const [fetchingReadme, setFetchingReadme] = useState(false)
 
@@ -44,22 +44,31 @@ export function ReaderPane() {
   }, [selectedId])
 
   // GitHub 条目：若 content_html 为空，自动拉取 README 并填充正文
+  const [readmeErr, setReadmeErr] = useState('')
+  const [readmeRetryTick, setReadmeRetryTick] = useState(0)
   useEffect(() => {
+    setReadmeErr('')
     if (!item || item.source_type !== 'github') return
     if (item.content_html) return // 已有正文（之前拉取过），直接用
     let alive = true
     setFetchingReadme(true)
     window.capybara.invoke('github:fetchReadme', item.id).then((r) => {
       if (!alive) return
-      const { html } = r as { html: string }
+      const { html, error } = r as { html: string; error?: string }
       if (html) {
-        // 更新本地 item 状态，触发正文清洗流程
-        setItem((prev) => prev ? { ...prev, content_html: html } : prev)
+        setItem((prev) => prev && prev.id === item.id ? { ...prev, content_html: html } : prev)
+      } else if (error) {
+        setReadmeErr(error)
       }
       setFetchingReadme(false)
-    }).catch(() => { if (alive) setFetchingReadme(false) })
+    }).catch((e) => {
+      if (alive) {
+        setReadmeErr((e as Error).message || '拉取 README 失败')
+        setFetchingReadme(false)
+      }
+    })
     return () => { alive = false }
-  }, [item])
+  }, [item?.id, item?.source_type, item?.content_html, readmeRetryTick])
 
   // 异步清洗正文 HTML（Web Worker），避免大文章卡顿渲染线程
   useEffect(() => {
@@ -236,7 +245,15 @@ export function ReaderPane() {
               ? <div className={contentClass} onClick={onContentClick} dangerouslySetInnerHTML={{ __html: html }} />
               : showReadmeLoading
                 ? <div className={`${contentClass} plain`}><p style={{ color: 'var(--text-2)' }}>正在从 GitHub 拉取 README…</p></div>
-                : <div className={`${contentClass} plain`} onClick={onContentClick}>{plainTextFromHtml(item.content_text || item.summary) || '（无正文快照，等待采集器抓取全文）'}</div>
+                : item.source_type === 'github' && readmeErr
+                  ? (
+                    <div className={`${contentClass} plain`}>
+                      <p style={{ color: 'var(--text-2)' }}>README 加载失败：{readmeErr}</p>
+                      <button className="mini" style={{ marginTop: 8 }} onClick={() => setReadmeRetryTick((n) => n + 1)}>重试拉取 README</button>
+                      {(item.content_text || item.summary) && <p style={{ marginTop: 14 }}>{plainTextFromHtml(item.content_text || item.summary)}</p>}
+                    </div>
+                  )
+                  : <div className={`${contentClass} plain`} onClick={onContentClick}>{plainTextFromHtml(item.content_text || item.summary) || '（无正文快照，等待采集器抓取全文）'}</div>
           )}
 
           {lightbox && (
@@ -247,59 +264,38 @@ export function ReaderPane() {
           )}
         </div>
 
-        {toc.length > 0 && (() => {
-          const tipHead = tip ? toc.find((t) => t.id === tip.id) : null
-          return (
-            <nav className="reader-toc-rail" aria-label="正文快速跳转" onMouseLeave={() => setTip(null)}>
-              <div className="reader-toc-track">
-                {toc.map((h) => {
-                  // 横线宽度正比于该章节内容字符数（消息密度热力图），clamp 12–30px
-                  const w = Math.max(12, Math.min(30, 12 + Math.floor(h.sectionChars / 60)))
-                  const isActive = activeId === h.id
-                  return (
-                    <button
-                      key={h.id}
-                      type="button"
-                      className={`toc-tick ${isActive ? 'is-active' : ''}`}
-                      style={{ '--tick-w': `${w}px` } as React.CSSProperties}
-                      aria-label={h.text}
-                      aria-current={isActive ? 'true' : undefined}
-                      onMouseEnter={(e) => {
-                        const btn = e.currentTarget as HTMLElement
-                        const rail = btn.closest('.reader-toc-rail') as HTMLElement
-                        if (btn && rail) {
-                          const br = btn.getBoundingClientRect()
-                          const rr = rail.getBoundingClientRect()
-                          setTip({ id: h.id, top: br.top - rr.top + br.height / 2 })
-                        }
-                      }}
-                      onFocus={(e) => {
-                        const btn = e.currentTarget as HTMLElement
-                        const rail = btn.closest('.reader-toc-rail') as HTMLElement
-                        if (btn && rail) {
-                          const br = btn.getBoundingClientRect()
-                          const rr = rail.getBoundingClientRect()
-                          setTip({ id: h.id, top: br.top - rr.top + br.height / 2 })
-                        }
-                      }}
-                      onBlur={() => setTip(null)}
-                      onClick={() => {
-                        setTip(null)
-                        scrollToHeading(h.id)
-                      }}
-                    />
-                  )
-                })}
-              </div>
-              {tipHead && (
-                <div className="toc-rail-tooltip" style={{ top: `${tip!.top}px` } as React.CSSProperties}>
-                  <div className="toc-rail-tooltip__title">{tipHead.text}</div>
-                  {tipHead.preview && <div className="toc-rail-tooltip__preview">{tipHead.preview}</div>}
-                </div>
-              )}
-            </nav>
-          )
-        })()}
+        {toc.length > 0 && (
+          <nav
+            className={`reader-toc-rail ${tocOpen ? 'is-open' : ''}`}
+            aria-label="正文快速跳转"
+            onMouseEnter={() => setTocOpen(true)}
+            onMouseLeave={() => setTocOpen(false)}
+            onFocus={() => setTocOpen(true)}
+            onBlur={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setTocOpen(false) }}
+          >
+            <div className="reader-toc-track">
+              {toc.map((h) => {
+                // 折叠态横条宽度正比于该章节内容字符数（章节体量提示），clamp 12–30px
+                const w = Math.max(12, Math.min(30, 12 + Math.floor(h.sectionChars / 60)))
+                const isActive = activeId === h.id
+                return (
+                  <button
+                    key={h.id}
+                    type="button"
+                    className={`toc-tick ${isActive ? 'is-active' : ''}`}
+                    style={{ '--tick-w': `${w}px` } as React.CSSProperties}
+                    aria-label={h.text}
+                    aria-current={isActive ? 'true' : undefined}
+                    onClick={() => scrollToHeading(h.id)}
+                  >
+                    <span className="toc-tick__bar" aria-hidden="true" />
+                    <span className="toc-tick__label">{h.text}</span>
+                  </button>
+                )
+              })}
+            </div>
+          </nav>
+        )}
       </div>
     </section>
   )

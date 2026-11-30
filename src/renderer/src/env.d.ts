@@ -89,6 +89,20 @@ export interface BookmarkLink {
   created_at: string
 }
 
+/** 浏览器收藏夹：本机检测到的浏览器 Profile */
+export interface BrowserProfileInfo {
+  id: string
+  browserId: string
+  browserName: string
+  profileDir: string
+  profileName: string
+  accountEmail: string
+  bookmarksPath: string
+  bookmarkCount: number
+  folderCount: number
+  updatedAt: string
+}
+
 /** 浏览器收藏夹：树形节点 */
 export interface BookmarkTreeNode {
   folder: BookmarkFolder
@@ -149,10 +163,44 @@ export interface NetLogEntry {
   source?: string
 }
 
+/** GitHub 模块配置与同步类型 */
+export interface GithubRateLimit {
+  limit: number
+  remaining: number
+  reset: number
+}
+
+export interface GithubConfig {
+  authLogin: string
+  hasToken: boolean
+  autoSync: boolean
+  lastSyncAt: string
+  lastSyncCount: number
+  lastSyncError: string
+  fullSynced: boolean
+}
+
+export interface GithubSyncProgress {
+  fetched: number
+  added: number
+  page: number
+  mode: 'incremental' | 'full'
+}
+
+export interface GithubSyncResult {
+  added: number
+  updated: number
+  total: number
+  mode: 'incremental' | 'full'
+  rateLimit?: GithubRateLimit
+}
+
 interface CapybaraBridge {
   invoke(channel: string, ...args: unknown[]): Promise<unknown>
   onSourcesUpdated(cb: () => void): void
-  onGithubProgress(cb: (progress: { fetched: number; page: number }) => void): void
+  onGithubProgress(cb: (progress: GithubSyncProgress) => void): () => void
+  /** 订阅 X 登录/书签导入进度 */
+  onXProgress(cb: (progress: { phase: string; count: number }) => void): void
   onNetLog(cb: (entry: NetLogEntry) => void): void
   /** 订阅书签网页缩略图捕获完成事件；返回取消订阅函数 */
   onBookmarkThumb(cb: (payload: { url: string; rel: string | null }) => void): () => void

@@ -100,7 +100,7 @@ export function Sidebar({ collapsed = false, style, dragging = false }: {
             <span className="rail-icon"><Icon name={n.icon} size={19} style={icoStyle(n.icon)} /></span>
           </button>
         ))}
-        <button className={`rail-btn ${activeSourceType === 'github' ? 'active' : ''}`} title={`GitHub ★（${sourceCounts['github'] || 0}）${ghSyncing ? ' · 同步中…' : ghSyncError ? ` · 同步失败：${ghSyncError}` : ''}`} {...pressBtn(() => ghSyncError ? retryGithubStars() : setSourceType('github'))}>
+        <button className={`rail-btn ${activeSourceType === 'github' ? 'active' : ''}`} title={`GitHub ★（${sourceCounts['github'] || 0}）${ghSyncing ? ' · 同步中…' : ghSyncError ? ` · 同步失败：${ghSyncError}` : ''}`} {...pressBtn(() => setSourceType('github'))}>
           <span className="rail-icon" style={icoStyle('github')}>
             {ghSyncing ? <Icon name="refresh" size={19} className="spin" style={icoStyle('github')} /> : <Icon name="github" size={19} style={icoStyle('github')} />}
           </span>

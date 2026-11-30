@@ -135,8 +135,12 @@ function AppearanceTab() {
   }
   const [, themeTick] = useState(0)
 
-  // Feature1：选中颜色主题后，把焦点与可视区域移到该卡片上
+  // Feature1：仅在用户主动切换颜色主题后，才将选中卡片滚入可视区域；
+  // 首次挂载跳过，避免打开「系统配置」时页面被自动滚到下方（音效库/UI 配色），遮挡顶部的「图标库」。
+  const prevColorThemeRef = useRef(appearance.colorTheme)
   useEffect(() => {
+    if (prevColorThemeRef.current === appearance.colorTheme) return
+    prevColorThemeRef.current = appearance.colorTheme
     const grid = styleGridRef.current
     if (!grid) return
     const active = grid.querySelector('.style-opt.active') as HTMLElement | null

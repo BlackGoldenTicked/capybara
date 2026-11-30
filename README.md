@@ -48,7 +48,7 @@
 
 | 模块 | 功能点 |
 |------|--------|
-| **内容采集** | RSS/Atom（30-1440min 分频调度 + 304 条件请求）、GitHub Star（REST API）、Twitter/X 书签（本地 JSON/CSV 导入）、热榜（tophub）、手动收集（⌘N） |
+| **内容采集** | RSS/Atom（30-1440min 分频调度 + 304 条件请求）、GitHub Star（登录即导入 / REST API）、Twitter/X 书签（内置窗口登录后导入书签，另支持 JSON/CSV 文件导入）、热榜（tophub）、手动收集（⌘N） |
 | **信息流** | 分页滚动加载（15 条/页）、未读延迟标记（翻页/切换视图时标已读）、全文搜索（FTS5 + LIKE 兜底）、来源筛选（按订阅源 / GitHub★ / Twitter 书签） |
 | **阅读面板** | 全文提取（readability + DOMPurify 净化）、30 套阅读配色 + 自定义、图片灯箱、文字缩放 70%-200%、标题可点击打开原文 |
 | **白板** | 自研 Canvas（拖拽/缩放/平移）、6 种卡片类型、四边中点拖拽连线（贝塞尔 + 关系标签）、本地附件 `board-asset://` 加载 |
@@ -150,8 +150,8 @@ SQLite 核心表（见 `src/main/db.ts`）：
 |---|---|---|
 | RSS / Atom | rss-parser | 不预置任何源，由用户手动添加 / 选择 RSS 源 / OPML 导入；支持单源 / 全部刷新；抓取失败（DNS/超时/403/证书）如实提示「无法获取数据」 |
 | tophub 热榜 | 抓取 + cheerio 解析 | 各榜单页，热度值入库 |
-| GitHub ★ | GitHub REST API（可选 token） | 按用户名拉取 starred 仓库（≤1000），写入 `source_type=github` |
-| X / Twitter 书签 | 本地文件导入（JSON / CSV） | X 官方读书签需付费凭证，走导入最现实；已修复 `full_text` 列名与 HTML 实体、媒体抽取 |
+| GitHub ★ | 账号登录（Device Flow）+ REST API | 登录成功即用该账号拉取 starred 仓库并入库；也可只填用户名走公开 API（60 次/小时） |
+| X / Twitter 书签 | 内置窗口登录 + 会话内抓取 | 应用内登录 X（独立持久化分区，会话仅存本机），登录后在书签页滚动收集推文入库；另保留 JSON / CSV 文件导入作为备选 |
 | 手动收集 | ⌘N 快速添加 | 粘 URL → readability 提正文 → 入收集箱（异步补全，不阻塞） |
 
 调度策略：每源独立频率（热榜 30min / RSS 30–1440min / GitHub 24h），失败自增 `error_count` 并保存真实 `last_error`（DNS/超时/403/CERT 等），UI 三处提示「无法获取数据」。

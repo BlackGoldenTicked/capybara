@@ -103,9 +103,13 @@ interface State {
   deleteLink: (id: number) => Promise<void>
   updateLink: (id: number, label: string) => Promise<void>
   autoPos: () => { x: number; y: number }
-  fetchGithubStars: (username: string) => Promise<{ added: number; total: number }>
+  fetchGithubStars: (mode?: 'incremental' | 'full') => Promise<{ added: number; updated: number; total: number; mode: 'incremental' | 'full'; rateLimit?: { limit: number; remaining: number; reset: number } }>
   retryGithubStars: () => Promise<void>
   importTwitterBookmarks: () => Promise<{ added: number; total: number }>
+  xStatus: () => Promise<{ loggedIn: boolean; handle: string }>
+  loginX: () => Promise<{ handle: string }>
+  logoutX: () => Promise<void>
+  importXBookmarks: () => Promise<{ added: number; total: number }>
 
   initAppearance: () => Promise<void>
   updateAppearance: (patch: Partial<Appearance>) => void
@@ -130,6 +134,7 @@ interface State {
   setBookmarkFolder: (folderId: number | null) => void
   selectBookmarkLink: (link: BookmarkLink | null) => void
   importBookmarks: () => Promise<{ added: number; total: number; folders: number }>
+  importBrowserBookmarks: (opts: { profileId: string; groupByProfile?: boolean }) => Promise<{ added: number; total: number; folders: number }>
   createBookmarkFolder: (parentId: number, title: string) => Promise<void>
   renameBookmarkFolder: (id: number, title: string) => Promise<void>
   deleteBookmarkFolder: (id: number) => Promise<void>
@@ -171,7 +176,7 @@ export const useStore = create<State>((set, get) => ({
   settingsOpen: false,
   shortcuts: { ...DEFAULT_SHORTCUTS },
 
-setScreen: (screen) => {
+  setScreen: (screen) => {
     set({ screen, activeSourceType: null })
     if (screen === 'board') void get().loadBoards()
     if (screen === 'bookmarks') void get().loadBookmarkTree()
@@ -421,17 +426,19 @@ setScreen: (screen) => {
     })
   },
 
-  fetchGithubStars: async (username) => {
+  fetchGithubStars: async (mode = 'incremental') => {
     set({ ghSyncing: true, ghSyncError: '' })
     try {
-      const r = await window.capybara.invoke('github:fetchStars', username) as { added: number; total: number }
+      const r = await window.capybara.invoke('github:fetchStars', { mode }) as {
+        added: number; updated: number; total: number; mode: 'incremental' | 'full'; rateLimit?: { limit: number; remaining: number; reset: number }
+      }
       await get().load()
       if (r.added > 0) {
-        set({ toast: `GitHub Star 已同步，新增 ${r.added} 条` })
-        setTimeout(() => { if (get().toast === `GitHub Star 已同步，新增 ${r.added} 条`) set({ toast: '' }) }, 3000)
+        get().showToast(`GitHub ★ 已同步，新增 ${r.added} 条`)
+      } else if (r.updated > 0) {
+        get().showToast(`GitHub ★ 已更新 ${r.updated} 条仓库信息`)
       } else {
-        set({ toast: 'GitHub Star 已是最新' })
-        setTimeout(() => { if (get().toast === 'GitHub Star 已是最新') set({ toast: '' }) }, 2000)
+        get().showToast('GitHub ★ 已是最新')
       }
       return r
     } catch (e) {
@@ -444,19 +451,29 @@ setScreen: (screen) => {
   },
 
   retryGithubStars: async () => {
-    const username = await (window.capybara.invoke('settings:get', 'github_stars_user') as Promise<string>)
-    if (!username?.trim()) {
-      get().showToast('未配置 GitHub 用户名，请先在设置中填写')
-      return
-    }
     try {
-      await get().fetchGithubStars(username.trim())
+      await get().fetchGithubStars('incremental')
     } catch (e) {
       get().showToast('同步失败：' + ((e as Error).message || '未知错误'))
     }
   },
   importTwitterBookmarks: async () => {
     const r = await window.capybara.invoke('twitter:importBookmarks') as { added: number; total: number }
+    await get().load()
+    return r
+  },
+  xStatus: async () => {
+    return await window.capybara.invoke('x:status') as { loggedIn: boolean; handle: string }
+  },
+  loginX: async () => {
+    const r = await window.capybara.invoke('x:login') as { handle: string }
+    return r
+  },
+  logoutX: async () => {
+    await window.capybara.invoke('x:logout')
+  },
+  importXBookmarks: async () => {
+    const r = await window.capybara.invoke('x:importBookmarks') as { added: number; total: number }
     await get().load()
     return r
   },
@@ -596,6 +613,26 @@ setScreen: (screen) => {
   },
   selectBookmarkLink: (link) => {
     set({ activeBookmarkLink: link, bookmarkRandomLink: null })
+  },
+  importBrowserBookmarks: async (opts) => {
+    try {
+      const r = await window.capybara.invoke('bookmarks:importFromBrowser', opts) as { added: number; total: number; folders: number }
+      await get().loadBookmarkTree()
+      if (r.total === 0) {
+        get().showToast('该浏览器 Profile 中没有可导入的书签')
+      } else {
+        set({ activeBookmarkFolderId: 1, activeBookmarkLink: null, bookmarkRandomLink: null })
+        get().showToast(
+          r.added > 0
+            ? `已从浏览器导入 ${r.added} 个新书签（共解析 ${r.total} 个，${r.folders} 个文件夹）`
+            : `已是最新（共扫描 ${r.total} 个书签，均已存在）`
+        )
+      }
+      return r
+    } catch (e) {
+      get().showToast('浏览器导入失败：' + (e as Error).message)
+      throw e
+    }
   },
   importBookmarks: async () => {
     try {

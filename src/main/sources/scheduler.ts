@@ -1,7 +1,8 @@
 import { dueFeeds, listFeeds, enforceRetention, markFeedFetched } from '../db'
 import { fetchRssFeed } from './rss'
 import { fetchTopHub } from './tophub'
-import { fetchGithubStars } from './github'
+import { fetchGithubStars, syncGithubStars } from './github'
+import { getGithubConfig } from './github-auth'
 import { extractError } from '../netlog'
 
 let timer: NodeJS.Timeout | null = null
@@ -75,6 +76,13 @@ export async function refreshAllFeeds(onDone?: () => void) {
         markFeedFetched(feed.id, true, msg)
       }
     })
+    // 「全部刷新」时若已配置 GitHub 访问凭证且开启了自动同步，顺带做一次增量同步（不阻塞 RSS）
+    const ghCfg = getGithubConfig()
+    if (ghCfg.autoSync && ghCfg.hasToken) {
+      try { await syncGithubStars({ mode: 'incremental' }) } catch (err) {
+        console.warn('[refreshAllFeeds] github 同步失败:', (err as Error).message)
+      }
+    }
   } finally {
     running = false
     try { enforceRetention(RETENTION_MAX) } catch { /* */ }

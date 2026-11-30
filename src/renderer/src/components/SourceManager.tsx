@@ -14,7 +14,7 @@ const KIND_LABEL: Record<MediaKind, string> = { article: '图文', podcast: '播
  *   3) Twitter 收藏：导入书签文件
  */
 export function SourceManager() {
-  const { feeds, addFeed, deleteFeed, refreshFeed, fetchGithubStars, importTwitterBookmarks, showToast } = useStore()
+  const { feeds, addFeed, deleteFeed, refreshFeed, fetchGithubStars, importTwitterBookmarks, importXBookmarks, showToast } = useStore()
   // ===== RSS =====
   const [rssMethod, setRssMethod] = useState<RssMethod>('add')
   const [name, setName] = useState('')
@@ -80,6 +80,15 @@ export function SourceManager() {
       if (r.total === 0) { setTwMsg('已取消或未选择文件'); return }
       setTwMsg(`导入完成：新增 ${r.added} / 共 ${r.total} 条书签`)
       showToast('Twitter 书签已更新')
+    } catch (e) { setTwMsg('失败：' + (e as Error).message) }
+  }
+  /** 登录 X 后在会话内抓取书签（未登录会先弹出登录窗口） */
+  const importFromX = async () => {
+    setTwMsg('准备中…')
+    try {
+      const r = await importXBookmarks()
+      setTwMsg(`导入完成：新增 ${r.added} / 收集 ${r.total} 条`)
+      showToast('X 书签已更新')
     } catch (e) { setTwMsg('失败：' + (e as Error).message) }
   }
 
@@ -200,7 +209,7 @@ export function SourceManager() {
         {/* ===== GitHub Star ===== */}
         <div className="set-card">
           <p className="src-label">GitHub Star</p>
-          <p className="src-hint">填入 GitHub 用户名，拉取你 starred 的仓库作为阅读条目（公开 API 约 60 次/小时，填入 Token 可提升额度）。</p>
+          <p className="src-hint">填入 GitHub 用户名即可拉取 starred 仓库（公开 API 约 60 次/小时，填 Token 可提升额度）。也可在「设置 › GitHub Star」一键登录，登录后自动导入。</p>
           <div className="src-grid-2">
             <div className="src-field">
               <label htmlFor="github-user">用户名</label>
@@ -224,9 +233,10 @@ export function SourceManager() {
         {/* ===== Twitter 收藏 ===== */}
         <div className="set-card">
           <p className="src-label">Twitter 收藏</p>
-          <p className="src-hint">X 官方 API 读取书签需付费 OAuth 凭证，本地无法实时拉取。请从 X 导出书签文件后在此导入。支持 JSON 数组或 CSV（含 url / text / author / created_at 等字段）。</p>
+          <p className="src-hint">登录 X 后直接读取你自己的书签（内置窗口登录，会话仅存本机）；也可导入已导出的 JSON / CSV 书签文件。</p>
           <div className="src-actions">
-            <button onClick={() => void importBookmarks()}><Icon name="twitter" size={14} /> 导入书签文件</button>
+            <button onClick={() => void importFromX()}><Icon name="twitter" size={14} /> 登录并导入书签</button>
+            <button onClick={() => void importBookmarks()}><Icon name="upload" size={14} /> 导入文件</button>
             <span className="src-hint src-grow">{twMsg}</span>
           </div>
         </div>

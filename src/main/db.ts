@@ -779,24 +779,38 @@ export function markFeedFetched(id: number, error: boolean, errMsg?: string, eta
 }
 
 // ===================== upsertItem（采集器去重写入） =====================
-export function upsertItem(input: Partial<Item>): { id: number; changed: boolean } {
+export function upsertItem(input: Partial<Item>): { id: number; changed: boolean; inserted: boolean } {
   const url = input.url ?? ''
   const st = input.source_type ?? 'manual'
-  const existing = db.prepare('SELECT id, title, summary, content_text, content_html, cover_url, kind, media_url, media_type, duration, published_at, fetched_at FROM items WHERE url = ? AND source_type = ?').get(url, st) as
-    { id: number; title: string; summary: string; content_text: string; content_html: string; cover_url: string; kind: string; media_url: string; media_type: string; duration: number; published_at: string; fetched_at: string } | undefined
+  const existing = db.prepare('SELECT id, title, author, summary, content_text, content_html, cover_url, kind, media_url, media_type, duration, published_at, fetched_at FROM items WHERE url = ? AND source_type = ?').get(url, st) as
+    { id: number; title: string; author: string; summary: string; content_text: string; content_html: string; cover_url: string; kind: string; media_url: string; media_type: string; duration: number; published_at: string; fetched_at: string } | undefined
+
+  // 未显式传入的字段保留库内已有值，避免增量同步 GitHub Star 时清空已缓存的 README（content_html）或描述（content_text）
+  const nextTitle = input.title !== undefined ? input.title : (existing?.title ?? '')
+  const nextAuthor = input.author !== undefined ? input.author : (existing?.author ?? '')
+  const nextSummary = input.summary !== undefined ? input.summary : (existing?.summary ?? '')
+  const nextContentText = input.content_text !== undefined ? input.content_text : (existing?.content_text ?? '')
+  const nextContentHtml = input.content_html !== undefined ? input.content_html : (existing?.content_html ?? '')
+  const nextCoverUrl = input.cover_url !== undefined ? input.cover_url : (existing?.cover_url ?? '')
+  const nextKind = input.kind !== undefined ? input.kind : (existing?.kind ?? 'article')
+  const nextMediaUrl = input.media_url !== undefined ? input.media_url : (existing?.media_url ?? '')
+  const nextMediaType = input.media_type !== undefined ? input.media_type : (existing?.media_type ?? '')
+  const nextDuration = input.duration !== undefined ? input.duration : (existing?.duration ?? 0)
+
   if (existing) {
     // 内容完全相同则跳过（避免每次抓取都触发表上的 FTS5 触发器重建索引，写放大修复 #10）
     const same =
-      existing.title === (input.title ?? '') &&
-      existing.summary === (input.summary ?? '') &&
-      existing.content_text === (input.content_text ?? '') &&
-      existing.content_html === (input.content_html ?? '') &&
-      existing.cover_url === (input.cover_url ?? '') &&
-      existing.kind === (input.kind ?? 'article') &&
-      existing.media_url === (input.media_url ?? '') &&
-      existing.media_type === (input.media_type ?? '') &&
-      existing.duration === (input.duration ?? 0)
-    if (same) return { id: existing.id, changed: false }
+      existing.title === nextTitle &&
+      existing.author === nextAuthor &&
+      existing.summary === nextSummary &&
+      existing.content_text === nextContentText &&
+      existing.content_html === nextContentHtml &&
+      existing.cover_url === nextCoverUrl &&
+      existing.kind === nextKind &&
+      existing.media_url === nextMediaUrl &&
+      existing.media_type === nextMediaType &&
+      existing.duration === nextDuration
+    if (same) return { id: existing.id, changed: false, inserted: false }
   }
   // 增量更新策略：已有条目不覆盖 published_at（除非原来就没有）
   // 防止 RSS 源重新生成 pubDate 导致历史时间被冲掉
@@ -816,24 +830,24 @@ export function upsertItem(input: Partial<Item>): { id: number; changed: boolean
   const r = db.prepare(`INSERT INTO items (source_type, source_name, url, title, author, summary, content_text, content_html, cover_url, status, published_at, feed_id, kind, media_url, media_type, duration)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'inbox', ?, ?, ?, ?, ?, ?)
     ON CONFLICT(url, source_type) DO UPDATE SET
-      title = excluded.title, summary = excluded.summary,
+      title = excluded.title, author = excluded.author, summary = excluded.summary,
       content_text = excluded.content_text, content_html = excluded.content_html,
       cover_url = excluded.cover_url, published_at = excluded.published_at,
       feed_id = excluded.feed_id, kind = excluded.kind,
       media_url = excluded.media_url, media_type = excluded.media_type, duration = excluded.duration`)
     .run(st, input.source_name ?? '', url,
-      input.title ?? '', input.author ?? '', input.summary ?? '', input.content_text ?? '',
-      input.content_html ?? '', input.cover_url ?? '', finalPubDate,
-      input.feed_id ?? 0, input.kind ?? 'article', input.media_url ?? '', input.media_type ?? '', input.duration ?? 0)
+      nextTitle, nextAuthor, nextSummary, nextContentText,
+      nextContentHtml, nextCoverUrl, finalPubDate,
+      input.feed_id ?? 0, nextKind, nextMediaUrl, nextMediaType, nextDuration)
   const id = Number(r.lastInsertRowid) || existing?.id || 0
   // 手动同步 items_fts：先删该 rowid 再重插（覆盖 ON CONFLICT UPDATE 路径触发器可能失效的情况，确保 FTS 索引与 items 一致）
   if (id) {
     try {
       db.prepare(`INSERT INTO items_fts(items_fts, rowid) VALUES('delete', ?)`).run(id)
-      db.prepare(`INSERT INTO items_fts(rowid, title, summary, content_text) VALUES (?,?,?,?)`).run(id, input.title ?? '', input.summary ?? '', input.content_text ?? '')
+      db.prepare(`INSERT INTO items_fts(rowid, title, summary, content_text) VALUES (?,?,?,?)`).run(id, nextTitle, nextSummary, nextContentText)
     } catch { /* FTS5 不可用时忽略 */ }
   }
-  return { id, changed: r.changes > 0 }
+  return { id, changed: r.changes > 0, inserted: !existing }
 }
 
 /**
@@ -879,12 +893,10 @@ export async function storeCover(id: number, url: string): Promise<void> {
   }
 }
 
-/** 数据保留策略：清理过量/过旧条目，但永久保留“已收藏 / 白板引用”的条目（修复 #11） */
+/** 数据保留策略：清理过量/过旧条目，但永久保留“已收藏 / 白板引用 / GitHub ★ / X 书签”（修复 #11） */
 export function enforceRetention(maxTotal = 8000, keepArchived = 3000): { removed: number } {
-  const boarded = db.prepare('SELECT COALESCE(item_id, -1) AS id FROM board_cards').all() as Array<{ id: number }>
-  const safe = new Set(boarded.map((b) => b.id))
   const whereSafe = (extra: string) =>
-    `${extra} AND id NOT IN (SELECT COALESCE(item_id,-1) FROM board_cards) AND status != 'favorite'`
+    `${extra} AND id NOT IN (SELECT COALESCE(item_id,-1) FROM board_cards) AND status != 'favorite' AND source_type NOT IN ('github','x_bookmark')`
   // 1) 归档超量：保留最新 keepArchived 条，删除更旧的归档
   db.prepare(`DELETE FROM items WHERE ${whereSafe("status = 'archived'")} AND id IN (
     SELECT id FROM items WHERE ${whereSafe("status = 'archived'")} ORDER BY fetched_at DESC LIMIT -1 OFFSET ?)`).run(keepArchived)
@@ -893,18 +905,27 @@ export function enforceRetention(maxTotal = 8000, keepArchived = 3000): { remove
     SELECT id FROM items WHERE ${whereSafe('1=1')} ORDER BY fetched_at DESC LIMIT -1 OFFSET ?)`).run(maxTotal)
   // 3) 维护 FTS 索引与体积
   try { db.exec('INSERT INTO items_fts(items_fts) VALUES("optimize")') } catch { /* */ }
-  const removed = 0
-  void safe
-  return { removed }
+  return { removed: 0 }
+}
+
+/** 按来源类型批量删除条目（例如切换 GitHub 账号或清空本地 GitHub ★ 缓存） */
+export function deleteItemsBySource(sourceType: SourceType): number {
+  const ids = db.prepare('SELECT id FROM items WHERE source_type = ?').all(sourceType) as Array<{ id: number }>
+  const r = db.prepare('DELETE FROM items WHERE source_type = ?').run(sourceType)
+  for (const { id } of ids) {
+    try { db.prepare(`INSERT INTO items_fts(items_fts, rowid) VALUES('delete', ?)`).run(id) } catch { /* */ }
+  }
+  try { db.exec('INSERT INTO items_fts(items_fts) VALUES("optimize")') } catch { /* */ }
+  return Number(r.changes)
 }
 
 /**
  * 用户触发的保留策略清理（设置 → 操作 → 立即清理）。
  * 仅清理「已归档」且抓取早于 keepArchivedDays 天的条目，以及单库超出 maxItems 时
- * 最旧的归档；白板引用与收藏永不被清理。返回实际删除条数。
+ * 最旧的归档；白板引用、收藏、GitHub ★ 与 X 书签永不被自动清理。返回实际删除条数。
  */
 export function purgeOldItems(keepArchivedDays: number, maxItems: number): { purged: number } {
-  const safe = "id NOT IN (SELECT COALESCE(item_id,-1) FROM board_cards) AND status != 'favorite'"
+  const safe = "id NOT IN (SELECT COALESCE(item_id,-1) FROM board_cards) AND status != 'favorite' AND source_type NOT IN ('github','x_bookmark')"
   const before = (db.prepare('SELECT COUNT(*) AS c FROM items').get() as { c: number }).c
   const days = Math.max(0, Math.floor(keepArchivedDays))
   if (days > 0) {

@@ -52,17 +52,16 @@ export default function App() {
     void (window.capybara.invoke('settings:get', 'feed_w') as Promise<string>).then((r) => { const n = Number(r); if (n >= 140) setFeedW(n) })
     void (window.capybara.invoke('settings:get', 'side_collapsed') as Promise<string>).then((r) => { if (r === '1') setSideCollapsed(true) })
     void (window.capybara.invoke('app:version') as Promise<string>).then((r) => setVersion(r || ''))
-    // 启动时自动拉取 GitHub Star：有 Token + 已设置用户名才触发
+    // 启动时自动拉取 GitHub Star：开启了自动同步且已配置访问凭证（Token）时做一次增量同步
     void (async () => {
       try {
-        const [{ has }, ghUser] = await Promise.all([
-          window.capybara.invoke('github:tokenStatus') as Promise<{ has: boolean }>,
-          window.capybara.invoke('settings:get', 'github_stars_user') as Promise<string>
-        ])
-        if (has && ghUser?.trim()) {
-          await useStore.getState().fetchGithubStars(ghUser.trim())
+        const cfg = await window.capybara.invoke('github:config') as {
+          hasToken: boolean; autoSync: boolean
         }
-      } catch { /* 错误已在 fetchGithubStars 中处理 */ }
+        if (cfg?.autoSync && cfg.hasToken) {
+          await useStore.getState().fetchGithubStars('incremental')
+        }
+      } catch { /* 错误已在 fetchGithubStars 中记录到 ghSyncError */ }
     })()
   }, [load, loadFeeds, loadBoards])
 

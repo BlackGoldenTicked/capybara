@@ -7,7 +7,7 @@ import os from 'node:os'
 import url from 'node:url'
 // execSync 已废弃：不再使用 system_profiler 等同步子进程命令（会阻塞主进程导致 UI 卡死）
 import {
-  initDb, listItems, listItemsPage, getItem, counts, updateStatus, markRead, setRead, deleteItem, addItem,
+  initDb, listItems, listItemsPage, getItem, counts, updateStatus, markRead, setRead, deleteItem, deleteItemsBySource, addItem,
   View, ItemStatus, MediaKind,
   listFeeds, listFeedsPage, countFeeds, addFeed, addFeeds, deleteFeed, upsertItem,
   listBoards, createBoard, deleteBoard,
@@ -22,11 +22,16 @@ import {
   getUncategorizedBookmarks, batchUpdateBookmarkAiCategory
 } from './db'
 import { LLM_PROVIDERS, getLlmConfig, isLlmConfigured, askLlm, askLlmJson } from './lib/llm'
-import { parseBookmarkHtml, groupByFolderPath } from './lib/bookmark-parser'
+import { parseBookmarkHtml, groupByFolderPath, type ParsedBookmark } from './lib/bookmark-parser'
+import { detectSystemBrowserProfiles, parseChromiumBookmarks } from './lib/browser-bookmarks'
 import { startIngestServer } from './ingest'
 import { startScheduler, refreshFeed, runDue, refreshAllFeeds } from './sources/scheduler'
-import { fetchStarsByUsername, githubHeaders } from './sources/github'
-import { startGithubDeviceLogin, pollGithubDeviceLogin, abortGithubDeviceLogin, hasGithubToken, setGithubToken, getGithubToken } from './sources/github-auth'
+import { syncGithubStars, githubHeaders, type GithubSyncMode } from './sources/github'
+import {
+  hasGithubToken, setGithubToken, getGithubToken,
+  getGithubConfig, saveGithubConfig, verifyGithubToken
+} from './sources/github-auth'
+import { xStatus, loginX, logoutX, importXBookmarks } from './sources/x-auth'
 import { marked } from 'marked'
 import * as cheerio from 'cheerio'
 
@@ -70,7 +75,48 @@ if (!app.isPackaged) {
     app.setPath('userData', devUserData)
     app.commandLine.appendSwitch('no-sandbox')
     app.commandLine.appendSwitch('disable-gpu-sandbox')
-  } catch {}
+  } catch { }
+}
+
+/** 将解析出的书签列表按文件夹路径增量写入数据库（供 HTML 导入与本机浏览器导入共用） */
+function persistParsedBookmarks(parsed: ParsedBookmark[]): { added: number; total: number; folders: number } {
+  const groups = groupByFolderPath(parsed)
+  const ROOT_ID = 1
+  const linksToInsert: Array<{ folderId: number; title: string; url: string; icon?: string; addDate?: number }> = []
+  const folderCache = new Map<string, number>()
+
+  for (const [folderPath, items] of groups) {
+    let currentFolderId = ROOT_ID
+    if (folderPath !== '未分类' && items[0].folderPath.length > 0) {
+      for (const segment of items[0].folderPath) {
+        const cacheKey = `${currentFolderId}/${segment}`
+        const cached = folderCache.get(cacheKey)
+        if (cached) {
+          currentFolderId = cached
+          continue
+        }
+        const existingRow = getDb().prepare(
+          'SELECT id FROM bookmark_folders WHERE parent_id = ? AND title = ? LIMIT 1'
+        ).get(currentFolderId, segment) as { id: number } | undefined
+        const existing = existingRow?.id ?? 0
+        if (existing) {
+          currentFolderId = existing
+          folderCache.set(cacheKey, existing)
+        } else {
+          const created = createBookmarkFolder(currentFolderId, segment)
+          currentFolderId = created.id
+          folderCache.set(cacheKey, created.id)
+        }
+      }
+    }
+    for (const item of items) {
+      linksToInsert.push({ folderId: currentFolderId, title: item.title, url: item.url, icon: item.icon, addDate: item.addDate })
+    }
+  }
+
+  const added = importBookmarkLinks(linksToInsert)
+  const stats = bookmarkStats()
+  return { added, total: parsed.length, folders: stats.folderCount }
 }
 
 /** 轻量 OPML 解析：提取所有带 xmlUrl 的 outline（兼容嵌套分组），返回 {title,url} 列表 */
@@ -302,9 +348,9 @@ function str(v: unknown): string { return typeof v === 'string' ? v : (v == null
 
 // 自定义协议：渲染进程通过 board-asset://<file> 安全访问白板本地附件（图片/视频/文件）
 protocol.registerSchemesAsPrivileged([
-{ scheme: 'board-asset', privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true } },
-{ scheme: 'cover', privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true } },
-{ scheme: 'local-path', privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true } }
+  { scheme: 'board-asset', privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true } },
+  { scheme: 'cover', privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true } },
+  { scheme: 'local-path', privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true } }
 ])
 
 let mainWindow: BrowserWindow | null = null
@@ -511,7 +557,7 @@ function registerIpc() {
           if (art.image) void storeCover(item.id, art.image)
         }
         notifyRefresh()
-      }).catch(() => {})
+      }).catch(() => { })
       return item
     }) as never,
 
@@ -553,7 +599,7 @@ function registerIpc() {
         if (Array.isArray(data.feeds)) {
           for (const f of data.feeds) {
             if (!f.url) continue
-            try { addFeed({ type: f.type || 'rss', name: f.name || f.url, url: f.url, schedule_min: f.schedule_min || 120 }) } catch {}
+            try { addFeed({ type: f.type || 'rss', name: f.name || f.url, url: f.url, schedule_min: f.schedule_min || 120 }) } catch { }
           }
         }
         return { ok: true, imported }
@@ -681,69 +727,107 @@ function registerIpc() {
     'discover:feeds': ((opts: Parameters<typeof discoverFeeds>[0]) => discoverFeeds(opts)) as never,
     'discover:add': ((xml_url: string, title: string, kind: MediaKind) => addFeed({ type: 'rss', name: title || xml_url, url: xml_url, schedule_min: 120, kind })) as never,
 
-    // ===== GitHub ★：按用户名拉取 starred 仓库（Link header 全量分页 + 丰富元数据） =====
-    'github:fetchStars': (async (username: string) => {
-      const name = (username || '').trim()
-      if (!name) throw new Error('请填写 GitHub 用户名')
-      const { added, total } = await fetchStarsByUsername(name, (fetched, page) => {
-        mainWindow?.webContents.send('github:progress', { fetched, page })
-      })
-      setSetting('github_stars_user', name)
+    // ===== GitHub ★：配置读取/保存/Token 校验/清空缓存（仅访问凭证方式） =====
+    'github:config': (() => getGithubConfig()) as never,
+    'github:saveConfig': ((patch: { autoSync?: boolean }) => {
+      return saveGithubConfig(patch || {})
+    }) as never,
+    'github:verifyToken': (async (token?: string) => {
+      const r = await verifyGithubToken(token)
+      if (r.valid && r.login && token === undefined) {
+        setSetting('github_auth_login', r.login)
+      }
+      return r
+    }) as never,
+    'github:clearStars': (() => {
+      const removed = deleteItemsBySource('github')
+      setSetting('github_stars_full_synced', '0')
+      setSetting('github_last_sync_at', '')
+      setSetting('github_last_sync_count', '0')
+      setSetting('github_last_sync_error', '')
       notifyRefresh()
-      return { added, total }
+      return { removed }
+    }) as never,
+
+    // ===== GitHub ★：同步当前访问凭证对应账号的 starred 仓库（增量 / 全量） =====
+    'github:fetchStars': (async (arg?: GithubSyncMode | { mode?: GithubSyncMode }) => {
+      const mode: GithubSyncMode = typeof arg === 'object' && arg !== null
+        ? (arg.mode ?? 'incremental')
+        : (arg ?? 'incremental')
+      const result = await syncGithubStars({
+        mode,
+        onProgress: (p) => {
+          mainWindow?.webContents.send('github:progress', p)
+        }
+      })
+      notifyRefresh()
+      return result
     }) as never,
     // ===== GitHub ★：按需拉取仓库 README（raw Markdown → marked 渲染 → 修相对链接） =====
     'github:fetchReadme': (async (itemId: number) => {
       const item = getItem(itemId)
       if (!item || item.source_type !== 'github') return { html: '' }
-      // 从 html_url 提取 owner/repo（格式：https://github.com/owner/repo）
-      const m = item.url.match(/github\.com\/([^/]+)\/([^/]+)/)
+      // 从 html_url 提取 owner/repo（清理末尾 .git / query / hash）
+      const m = item.url.match(/github\.com\/([^/]+)\/([^/?#]+)/)
       if (!m) return { html: '' }
-      const [, owner, repo] = m
+      const owner = m[1]
+      const repo = m[2].replace(/\.git$/i, '')
       const token = getGithubToken()
       try {
         const res = await fetch(`https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/readme`, {
           headers: githubHeaders(token, 'application/vnd.github.raw+json'), signal: AbortSignal.timeout(15000)
         })
         if (res.status === 404) return { html: '<p style="color:var(--text-2)">该仓库暂无 README 文件</p>' }
-        if (res.status === 403) return { html: '<p style="color:var(--text-2)">GitHub API 速率超限，请稍后再试或在设置中填入 Token</p>' }
-        if (!res.ok) return { html: '' }
+        if (res.status === 401) return { html: '', error: 'GitHub Token 无效或已过期，请在设置中更新 Token' }
+        if (res.status === 403 || res.status === 429) {
+          return { html: '', error: token ? 'GitHub API 速率超限，请稍后再试' : 'GitHub 公开 API 速率超限，请在「设置 → GitHub Star」配置 Token' }
+        }
+        if (!res.ok) return { html: '', error: `拉取 README 失败（HTTP ${res.status}）` }
         // raw 格式直接返回 Markdown 源文本，本地用 marked 渲染（比 GitHub 服务端渲染保留更多结构，可提取目录）
         const md = await res.text()
         let html = ''
         try { html = await marked.parse(md) } catch { html = `<pre>${md.replace(/[<>&]/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;' }[c] ?? c))}</pre>` }
         // README 中的相对图片/链接 → 绝对 URL（否则渲染时全挂）
         html = fixRepoRelativeUrls(html, owner, repo)
-        // 存入数据库，后续打开即不再重复请求
+        // 存入数据库，仅更新 content_html，保留原有 description（content_text）与 author 以维持 FTS 索引完整
         if (html) {
           upsertItem({
-            id: itemId, source_type: 'github', source_name: item.source_name, url: item.url,
-            title: item.title, summary: item.summary, content_html: html, content_text: '',
+            source_type: 'github', source_name: item.source_name, url: item.url,
+            title: item.title, author: item.author, summary: item.summary,
+            content_html: html, content_text: item.content_text,
             cover_url: item.cover_url, published_at: item.published_at
           })
         }
         return { html }
-      } catch {
-        return { html: '' }
+      } catch (e) {
+        return { html: '', error: (e as Error).message || '网络请求失败' }
       }
     }) as never,
 
-    // ===== GitHub ★：OAuth Device Flow 一键登录（两步：申请验证码 → 轮询 token）=====
-    'github:deviceLogin': (async () => {
-      return await startGithubDeviceLogin()
-    }) as never,
-    'github:pollLogin': (async () => {
-      return await pollGithubDeviceLogin()
-    }) as never,
-    'github:abortLogin': (() => {
-      abortGithubDeviceLogin()
-    }) as never,
-    // ===== GitHub ★：Token 状态/手动写入（safeStorage 加密存储） =====
+    // ===== GitHub ★：访问凭证（Token）状态/写入（safeStorage 加密存储 + 自动校验） =====
     'github:tokenStatus': (() => {
-      return { has: hasGithubToken() }
+      return { has: hasGithubToken(), login: (getSetting('github_auth_login') || '').trim() }
     }) as never,
-    'github:setToken': ((token: string) => {
-      setGithubToken(token || '')
+    'github:setToken': (async (token: string) => {
+      const value = (token || '').trim()
+      if (!value) {
+        setGithubToken('')
+        return { has: false, valid: true, cleared: true }
+      }
+      // 写入前先校验 Token 有效性，避免保存无效 Token 导致后续同步全部 401
+      const verify = await verifyGithubToken(value)
+      if (!verify.valid) {
+        return { has: hasGithubToken(), valid: false, error: verify.error, rateLimit: verify.rateLimit }
+      }
+      const prevAuth = (getSetting('github_auth_login') || '').trim()
+      setGithubToken(value)
+      if (verify.login) {
+        setSetting('github_auth_login', verify.login)
+        if (prevAuth && prevAuth.toLowerCase() !== verify.login.toLowerCase()) {
+          setSetting('github_stars_full_synced', '0')
+        }
+      }
+      return { has: true, valid: true, login: verify.login, rateLimit: verify.rateLimit }
     }) as never,
 
     // ===== Twitter/X 书签：导入本地导出文件（X API 读取书签需付费凭证，走导入最现实） =====
@@ -770,6 +854,17 @@ function registerIpc() {
       return { added, total: tweets.length }
     }) as never,
 
+    // ===== X（Twitter）书签：内置窗口登录 → 会话内抓取书签（免付费 API） =====
+    'x:status': (async () => xStatus()) as never,
+    'x:login': (async () =>
+      loginX((p) => mainWindow?.webContents.send('x:progress', p))) as never,
+    'x:logout': (async () => logoutX()) as never,
+    'x:importBookmarks': (async () => {
+      const r = await importXBookmarks((p) => mainWindow?.webContents.send('x:progress', p))
+      notifyRefresh()
+      return r
+    }) as never,
+
     // ===== 浏览器收藏夹 =====
     'bookmarks:tree': (() => getBookmarkTree()) as never,
     // 链接卡片封面：批量查缩略图缓存，未缓存的入队后台捕获，完成后经 bookmarks:thumbReady 推送
@@ -785,6 +880,18 @@ function registerIpc() {
     'bookmarks:moveFolder': ((id: number, newParentId: number) => moveBookmarkFolder(id, newParentId)) as never,
     'bookmarks:listLinks': ((folderId: number) => listBookmarkLinks(folderId)) as never,
     'bookmarks:deleteLink': ((id: number) => deleteBookmarkLink(id)) as never,
+    'bookmarks:detectBrowsers': (() => {
+      return detectSystemBrowserProfiles()
+    }) as never,
+    'bookmarks:importFromBrowser': ((opts: { profileId: string; groupByProfile?: boolean }) => {
+      const profiles = detectSystemBrowserProfiles()
+      const target = profiles.find((p) => p.id === opts?.profileId)
+      if (!target) throw new Error('未找到指定的浏览器配置，请重新扫描')
+      const prefix = opts?.groupByProfile ? `${target.browserName} - ${target.profileName}` : undefined
+      const { bookmarks } = parseChromiumBookmarks(target.bookmarksPath, prefix)
+      if (bookmarks.length === 0) return { added: 0, total: 0, folders: bookmarkStats().folderCount }
+      return persistParsedBookmarks(bookmarks)
+    }) as never,
     'bookmarks:import': (async () => {
       const res = await dialog.showOpenDialog(mainWindow!, {
         title: '导入浏览器收藏夹',
@@ -795,50 +902,7 @@ function registerIpc() {
       const raw = fs.readFileSync(res.filePaths[0], 'utf-8')
       const parsed = parseBookmarkHtml(raw)
       if (parsed.length === 0) return { added: 0, total: 0, folders: 0 }
-
-      // 按文件夹路径分组，为每个路径创建文件夹结构
-      const groups = groupByFolderPath(parsed)
-      // 根目录 ID
-      const ROOT_ID = 1
-      const linksToInsert: Array<{ folderId: number; title: string; url: string; icon?: string; addDate?: number }> = []
-
-      // 缓存文件夹查找结果，避免重复查询整棵树
-      const folderCache = new Map<string, number>()
-
-      for (const [folderPath, items] of groups) {
-        // 为每个文件夹路径创建嵌套文件夹结构
-        let currentFolderId = ROOT_ID
-        if (folderPath !== '未分类' && items[0].folderPath.length > 0) {
-          for (const segment of items[0].folderPath) {
-            const cacheKey = `${currentFolderId}/${segment}`
-            const cached = folderCache.get(cacheKey)
-            if (cached) {
-              currentFolderId = cached
-              continue
-            }
-            // 查找是否已存在同名子文件夹（直接用 SQL，避免全树递归）
-            const existingRow = getDb().prepare(
-              'SELECT id FROM bookmark_folders WHERE parent_id = ? AND title = ? LIMIT 1'
-            ).get(currentFolderId, segment) as { id: number } | undefined
-            const existing = existingRow?.id ?? 0
-            if (existing) {
-              currentFolderId = existing
-              folderCache.set(cacheKey, existing)
-            } else {
-              const created = createBookmarkFolder(currentFolderId, segment)
-              currentFolderId = created.id
-              folderCache.set(cacheKey, created.id)
-            }
-          }
-        }
-        for (const item of items) {
-          linksToInsert.push({ folderId: currentFolderId, title: item.title, url: item.url, icon: item.icon, addDate: item.addDate })
-        }
-      }
-
-      const added = importBookmarkLinks(linksToInsert)
-      const stats = bookmarkStats()
-      return { added, total: parsed.length, folders: stats.folderCount }
+      return persistParsedBookmarks(parsed)
     }) as never,
 
     // ===== LLM 通用客户端 =====

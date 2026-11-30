@@ -128,7 +128,8 @@ function Row({ index, style, data }: ListChildComponentProps<RowData>) {
 
 export function ItemList() {
   const { items, selectedId, select, view, activeSourceType, markAllRead, clearInbox, showToast,
-    openInBrowser, toggleRead, setStatus, deleteItem, feeds, itemsLoadingMore, itemsDone, loadMoreItems } = useStore()
+    openInBrowser, toggleRead, setStatus, deleteItem, feeds, itemsLoadingMore, itemsDone, loadMoreItems,
+    ghSyncing, retryGithubStars, openSettings } = useStore()
   const viewLabel = { rss: 'RSS', podcast: '播客', video: '视频', later: '稍后读', favorite: '已收藏', archived: '归档', all: '全部条目' }[view]
   const sourceLabelMap: Record<string, string> = { github: 'GitHub ★', x_bookmark: 'Twitter 书签' }
   const headerLabel = activeSourceType ? (sourceLabelMap[activeSourceType] || SOURCE_LABEL[activeSourceType] || '来源') : viewLabel
@@ -136,10 +137,12 @@ export function ItemList() {
   // 订阅源抓取失败（error_count>0）时，RSS 空状态提示「无法获取数据」并列出真实原因，而非一长串引导文案
   const rssErrFeeds = feeds.filter((f) => f.error_count > 0 && f.type === 'rss')
   const showFetchError = view === 'rss' && !activeSourceType && rssErrFeeds.length > 0
-  const emptyTitle = view === 'rss' ? 'RSS 为空' : '暂无条目'
-  const emptyHint = view === 'rss'
-    ? '按 N 收集一个链接，或左侧「来源管理」添加订阅源。'
-    : '当前视图没有条目。'
+  const emptyTitle = activeSourceType === 'github' ? '暂无 GitHub Star' : (view === 'rss' ? 'RSS 为空' : '暂无条目')
+  const emptyHint = activeSourceType === 'github'
+    ? '前往「系统配置 → GitHub Star」配置访问凭证（Token）即可同步。'
+    : view === 'rss'
+      ? '按 N 收集一个链接，或左侧「来源管理」添加订阅源。'
+      : '当前视图没有条目。'
 
   const wrapRef = useRef<HTMLDivElement>(null)
   const scrollTimerRef = useRef<number>(0)
@@ -215,7 +218,17 @@ export function ItemList() {
                 <Icon name="list" size={15} />
               </button>
             </div>
-            {(view === 'rss' || view === 'podcast' || view === 'video') && (
+            {activeSourceType === 'github' && (
+              <>
+                <button className="mini" title="增量同步 GitHub ★" disabled={ghSyncing} {...pressBtn(() => void retryGithubStars())}>
+                  <Icon name="refresh" size={13} className={ghSyncing ? 'spin' : ''} /> {ghSyncing ? '同步中' : '同步'}
+                </button>
+                <button className="mini" title="打开 GitHub Star 配置" {...pressBtn(() => openSettings('github'))}>
+                  <Icon name="settings" size={13} /> 配置
+                </button>
+              </>
+            )}
+            {!activeSourceType && (view === 'rss' || view === 'podcast' || view === 'video') && (
               <>
                 <button className="mini" title={`把${viewLabel}未读全部标为已读`} {...pressBtn(() => void markAllRead(view))}>
                   <Icon name="check" size={13} /> 标为已读
@@ -247,6 +260,11 @@ export function ItemList() {
             <div className="empty">
               <p className="empty-title">{emptyTitle}</p>
               <p>{emptyHint}</p>
+              {activeSourceType === 'github' && (
+                <button className="mini" style={{ marginTop: 10 }} {...pressBtn(() => openSettings('github'))}>
+                  <Icon name="settings" size={13} /> 前往 GitHub 配置
+                </button>
+              )}
             </div>
           )
         ) : (

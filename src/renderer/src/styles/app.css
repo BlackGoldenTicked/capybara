@@ -545,7 +545,7 @@ background-color: var(--color-background-primary);
 .reader-content .embed-fallback { font-size: 0.9em; color: var(--color-text-tertiary); padding: 10px 14px; border: 0.5px dashed var(--color-border-tertiary); border-radius: 8px; margin: 1.1em 0; }
 .reader-content .embed-fallback a { color: var(--color-text-info); }
 
-/* ===== 正文左侧悬浮快速跳转尺（复刻截图：悬浮横杠阵列 + Hover 卡片预览） ===== */
+/* ===== 正文左侧章节尺（参考 WorkBuddy 大纲）：默认只显示横条，悬浮整列展开为文字 ===== */
 .reader-body-wrap {
   position: relative;
   flex: 1;
@@ -569,130 +569,141 @@ background-color: var(--color-background-primary);
   display: flex;
   flex-direction: column;
   align-items: flex-start;
-  gap: 5px;
-  padding: 6px 2px;
+  gap: 2px;
+  width: 44px; /* 折叠态固定宽度，展开时才能做宽度过渡；右侧留白给横条 hover 伸长 */
+  padding: 4px 12px 4px 2px;
   pointer-events: auto;
   max-height: min(72vh, 580px);
   overflow-y: auto;
+  overflow-x: hidden;
   scrollbar-width: none;
+  border: 0.5px solid transparent;
+  border-radius: 10px;
+  transition: width .18s cubic-bezier(.16, 1, .3, 1), padding .18s cubic-bezier(.16, 1, .3, 1),
+    background .18s ease, box-shadow .18s ease, border-color .18s ease;
 }
 .reader-toc-track::-webkit-scrollbar {
   display: none;
 }
 
-/* 横杠 tick 按钮：重置全局 button 的 min-height: 30px */
+/* 展开态：整列变成浮层卡片，文字随之展开 */
+.reader-toc-rail.is-open .reader-toc-track {
+  width: 264px;
+  padding: 8px 10px;
+  background: var(--color-background-primary);
+  border-color: color-mix(in srgb, var(--rt-fg, var(--color-text-primary)) 12%, transparent);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.12), 0 2px 6px rgba(0, 0, 0, 0.05);
+  backdrop-filter: blur(16px);
+}
+
+html.dark .reader-toc-rail.is-open .reader-toc-track {
+  background: color-mix(in srgb, var(--color-background-primary) 94%, var(--color-background-secondary));
+  border-color: color-mix(in srgb, var(--color-text-primary) 16%, transparent);
+  box-shadow: 0 10px 36px rgba(0, 0, 0, 0.45), 0 2px 8px rgba(0, 0, 0, 0.25);
+}
+
+/* 单行：横条 + 标题（标题默认收起宽度为 0，展开态才有宽度） */
 .toc-tick {
   position: relative;
-  display: block;
-  width: var(--tick-w, 16px);
-  height: 2.5px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 16px;
   min-height: 0 !important;
   min-width: 0 !important;
   padding: 0 !important;
   margin: 0;
   border: none;
+  background: none;
+  box-shadow: none;
+  cursor: pointer;
+  pointer-events: auto;
+  outline: none;
+  flex-shrink: 0;
+  text-align: left;
+}
+
+/* 横条本体：折叠态宽度正比于章节体量（12–30px），展开态统一为短横 */
+.toc-tick__bar {
+  display: block;
+  width: var(--tick-w, 16px);
+  height: 2.5px;
+  flex-shrink: 0;
   border-radius: 999px;
   /* 正文区前景（fallback UI 前景），mix 18% 透明让暗色背景也能看到细线；
      box-shadow 内描边兜底：即便某配色主题对比度不足，也有轮廓可见。 */
   background: color-mix(in srgb, var(--rt-fg, var(--color-text-primary)) 18%, transparent);
   box-shadow: 0 0 0 0.5px color-mix(in srgb, var(--rt-fg, var(--color-text-primary)) 12%, transparent);
-  cursor: pointer;
-  pointer-events: auto;
   transition: width .16s ease, height .16s ease, background .16s ease, transform .16s ease, box-shadow .16s ease;
-  outline: none;
-  flex-shrink: 0;
 }
 
-/* 扩大可交互热区，使细横杠极易划过与点击 */
-.toc-tick::before {
-  content: '';
-  position: absolute;
-  inset: -4px -6px;
+/* 标题文字：折叠态隐藏（宽度 0 + 透明），展开态渲染为单行省略 */
+.toc-tick__label {
+  display: block;
+  max-width: 0;
+  opacity: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: 12.5px;
+  line-height: 16px;
+  color: var(--color-text-tertiary);
+  pointer-events: none;
+  transition: max-width .18s cubic-bezier(.16, 1, .3, 1), opacity .12s ease, color .12s ease;
 }
 
-/* 悬停时的横杠：变长、微加粗、显示高亮色 */
-.toc-tick:hover {
+.reader-toc-rail.is-open .toc-tick__label {
+  max-width: 224px;
+  opacity: 1;
+}
+
+.reader-toc-rail.is-open .toc-tick:hover .toc-tick__label {
+  color: var(--color-text-secondary);
+}
+
+.reader-toc-rail.is-open .toc-tick.is-active .toc-tick__label {
+  color: var(--color-text-primary);
+  font-weight: 600;
+}
+
+.toc-tick:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--card-accent, var(--accent-info)) 40%, transparent);
+  outline-offset: 1px;
+  border-radius: 4px;
+}
+
+/* 悬停 / 当前阅读位置的横条：变长、微加粗、显示高亮色 */
+.toc-tick:hover .toc-tick__bar {
   width: calc(var(--tick-w, 16px) + 8px);
   height: 3px;
   background: var(--card-accent, var(--accent-info, #10b981));
   box-shadow: 0 0 6px color-mix(in srgb, var(--card-accent, var(--accent-info, #10b981)) 40%, transparent);
 }
 
-.toc-tick:focus-visible {
-  width: calc(var(--tick-w, 16px) + 8px);
-  height: 3px;
-  background: var(--card-accent, var(--accent-info, #10b981));
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--card-accent, var(--accent-info)) 30%, transparent);
-}
-
-/* 当前阅读位置高亮（is-active） */
-.toc-tick.is-active {
+.toc-tick.is-active .toc-tick__bar {
   width: calc(var(--tick-w, 16px) + 10px);
   height: 3px;
   background: var(--card-accent, var(--accent-info, #10b981));
   box-shadow: 0 1px 5px color-mix(in srgb, var(--card-accent, var(--accent-info)) 50%, transparent);
 }
 
-.toc-tick:active {
+.toc-tick:active .toc-tick__bar {
   transform: scaleX(0.95);
 }
 
-/* Hover 浮动卡片预览 */
-.toc-rail-tooltip {
-  position: absolute;
-  left: calc(100% + 10px);
-  transform: translateY(-50%);
-  min-width: 180px;
-  max-width: 300px;
-  padding: 8px 12px;
-  border-radius: 8px;
-  background: var(--color-background-primary);
-  color: var(--color-text-primary);
-  border: 0.5px solid color-mix(in srgb, var(--color-text-primary) 14%, transparent);
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.12), 0 2px 6px rgba(0, 0, 0, 0.05);
-  pointer-events: none;
-  font-size: 12px;
-  line-height: 1.5;
-  user-select: none;
-  z-index: 30;
-  backdrop-filter: blur(16px);
-  animation: tocTipIn .15s cubic-bezier(0.16, 1, 0.3, 1) both;
+/* 展开态覆盖：横条统一宽度，保证文字起点对齐 */
+.reader-toc-rail.is-open .toc-tick__bar,
+.reader-toc-rail.is-open .toc-tick:hover .toc-tick__bar,
+.reader-toc-rail.is-open .toc-tick.is-active .toc-tick__bar {
+  width: 12px;
+  height: 2.5px;
 }
 
-html.dark .toc-rail-tooltip {
-  background: color-mix(in srgb, var(--color-background-primary) 92%, var(--color-background-secondary));
-  border-color: color-mix(in srgb, var(--color-text-primary) 18%, transparent);
-  box-shadow: 0 10px 36px rgba(0, 0, 0, 0.45), 0 2px 8px rgba(0, 0, 0, 0.25);
-}
-
-.toc-rail-tooltip__title {
-  font-weight: 600;
-  color: var(--color-text-primary);
-  margin-bottom: 4px;
-  font-size: 13px;
-  line-height: 1.4;
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-  word-break: break-word;
-}
-
-.toc-rail-tooltip__preview {
-  font-size: 12px;
-  line-height: 1.5;
-  color: var(--color-text-secondary);
-  display: -webkit-box;
-  -webkit-line-clamp: 3;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-  word-break: break-word;
-  white-space: normal;
-}
-
-@keyframes tocTipIn {
-  from { opacity: 0; transform: translateY(-50%) translateX(6px) scale(0.98); }
-  to   { opacity: 1; transform: translateY(-50%) translateX(0) scale(1); }
+.reader-toc-rail.is-open .toc-tick.is-active .toc-tick__bar {
+  height: 3px;
+  background: var(--color-text-primary);
+  box-shadow: none;
 }
 
 /* 阅读正文独立配色（跟随界面时无 [data-reading-theme]，走上面默认 UI 变量） */

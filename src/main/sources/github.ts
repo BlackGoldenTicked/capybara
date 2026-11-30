@@ -1,5 +1,5 @@
-import { upsertItem, markFeedFetched, getSetting, storeCover } from '../db'
-import { getGithubToken } from './github-auth'
+import { upsertItem, markFeedFetched, getSetting, setSetting, storeCover } from '../db'
+import { getGithubToken, parseRateLimit, type GithubRateLimit } from './github-auth'
 import type { Feed } from '../db'
 
 /** GitHub starred API 单条返回（star+json preview 时 repo 包装 + starred_at） */
@@ -15,13 +15,29 @@ interface RawRepo {
   owner?: { login?: string; avatar_url?: string }
   pushed_at?: string
   created_at?: string
-  // 以下为丰富元数据（任务 #2）
   language?: string | null
   stargazers_count?: number
   forks_count?: number
   topics?: string[]
   homepage?: string | null
   archived?: boolean
+}
+
+export type GithubSyncMode = 'incremental' | 'full'
+
+export interface GithubSyncProgress {
+  fetched: number
+  added: number
+  page: number
+  mode: GithubSyncMode
+}
+
+export interface GithubSyncResult {
+  added: number
+  updated: number
+  total: number
+  mode: GithubSyncMode
+  rateLimit?: GithubRateLimit
 }
 
 /** 统一的 GitHub API 请求头 */
@@ -66,106 +82,159 @@ function normalizeEntry(entry: StarEntry): { repo: RawRepo; starredAt?: string }
   return { repo: r, starredAt: entry.starred_at }
 }
 
-/** 单条 star 写库 */
-function writeStar(entry: { repo: RawRepo; starredAt?: string }, sourceName: string): boolean {
+/** 构造友好的 GitHub HTTP 错误提示 */
+function formatGithubHttpError(res: Response): string {
+  const rl = parseRateLimit(res.headers)
+  const retryAfter = res.headers.get('retry-after')
+  if (res.status === 401) {
+    return 'GitHub 访问凭证无效或已过期（401），请在「设置 → GitHub Star」更新 Token'
+  }
+  if (res.status === 403 || res.status === 429) {
+    if (rl && rl.remaining === 0) {
+      const waitMin = rl.reset ? Math.max(1, Math.ceil((rl.reset * 1000 - Date.now()) / 60_000)) : 0
+      const waitHint = waitMin ? `，约 ${waitMin} 分钟后重置` : ''
+      return `GitHub API 速率超限（${rl.limit} 次/小时${waitHint}）`
+    }
+    if (retryAfter) {
+      return `GitHub API 触发防滥用限流，请等待 ${retryAfter} 秒后重试`
+    }
+    return `GitHub API 访问被拒绝（${res.status}），请检查 Token 权限或稍后重试`
+  }
+  return `GitHub API 错误（${res.status}）`
+}
+
+/**
+ * 单条 star 写库。
+ * 注意：不传 content_html，由 upsertItem 保留已缓存的 README 正文，避免同步时冲掉 README。
+ */
+function writeStar(entry: { repo: RawRepo; starredAt?: string }): { inserted: boolean; changed: boolean } {
   const r = entry.repo
-  const { id, changed } = upsertItem({
+  const { id, changed, inserted } = upsertItem({
     source_type: 'github',
-    source_name: sourceName,
+    source_name: 'GitHub ★',
     url: r.html_url!,
     title: r.full_name ?? r.html_url!,
     author: r.owner?.login ?? '',
     summary: formatRepoSummary(r),
     content_text: r.description ?? '',
     cover_url: r.owner?.avatar_url ?? '',
-    // 优先用 starred_at（用户 star 的时间），fallback 到 pushed_at/created_at
     published_at: entry.starredAt || r.pushed_at || r.created_at || new Date().toISOString()
   })
-  if (changed && r.owner?.avatar_url) void storeCover(id, r.owner.avatar_url)
-  return changed
+  if ((inserted || changed) && r.owner?.avatar_url) void storeCover(id, r.owner.avatar_url)
+  return { inserted, changed }
+}
+
+/** 并发防重入锁：同一时刻只允许一个 GitHub Star 同步任务在跑 */
+let activeSync: Promise<GithubSyncResult> | null = null
+
+export function isGithubSyncing(): boolean {
+  return activeSync !== null
 }
 
 /**
- * 调度器入口：通过 GitHub REST API 同步当前登录用户的 starred repos（需 Token）。
- * 增量同步：sort=created&direction=desc 从新到旧分页拉取，当一整页全是已存在的 star 时提前终止。
+ * 统一的 GitHub Star 同步入口（仅使用访问凭证 Token，调用 `/user/starred`）：
+ * - 增量同步策略：按 `sort=created&direction=desc` 从新到旧分页；
+ *   仅当历史已完成过全量同步且本页无任何新入库条目（`insertedInPage === 0`）时提前终止；
+ *   若首次同步曾中断或用户显式请求 `full` 模式，则完整拉完所有页并记录 `github_stars_full_synced = '1'`。
  */
+export async function syncGithubStars(options?: {
+  mode?: GithubSyncMode
+  onProgress?: (p: GithubSyncProgress) => void
+}): Promise<GithubSyncResult> {
+  if (activeSync) return activeSync
+
+  const run = async (): Promise<GithubSyncResult> => {
+    const token = getGithubToken()
+    if (!token) {
+      throw new Error('未配置 GitHub 访问凭证（Token），请先在「设置 → GitHub Star」配置')
+    }
+
+    const hasFullSynced = getSetting('github_stars_full_synced') === '1'
+    const mode: GithubSyncMode = options?.mode === 'full' || !hasFullSynced ? 'full' : 'incremental'
+
+    let page = 1
+    let added = 0
+    let updated = 0
+    let lastRateLimit: GithubRateLimit | undefined
+    const seen = new Set<string>()
+    let reachedEnd = false
+
+    try {
+      while (true) {
+        const endpoint = `https://api.github.com/user/starred?per_page=100&page=${page}&sort=created&direction=desc`
+        const res = await fetch(endpoint, {
+          headers: githubHeaders(token),
+          signal: AbortSignal.timeout(60_000)
+        })
+        lastRateLimit = parseRateLimit(res.headers) ?? lastRateLimit
+
+        if (!res.ok) {
+          throw new Error(formatGithubHttpError(res))
+        }
+
+        const data = await res.json() as StarEntry[]
+        if (!data.length) {
+          reachedEnd = true
+          break
+        }
+
+        let insertedInPage = 0
+        for (const raw of data) {
+          const entry = normalizeEntry(raw)
+          if (!entry || !entry.repo.html_url) continue
+          if (seen.has(entry.repo.html_url)) continue
+          seen.add(entry.repo.html_url)
+          const { inserted, changed } = writeStar(entry)
+          if (inserted) {
+            added++
+            insertedInPage++
+          } else if (changed) {
+            updated++
+          }
+        }
+
+        options?.onProgress?.({ fetched: seen.size, added, page, mode })
+
+        if (mode === 'incremental' && insertedInPage === 0) {
+          break
+        }
+
+        if (!hasNextPage(res.headers.get('link'))) {
+          reachedEnd = true
+          break
+        }
+
+        await new Promise((r) => setTimeout(r, 400))
+        page++
+      }
+
+      if (mode === 'full' && reachedEnd) {
+        setSetting('github_stars_full_synced', '1')
+      }
+      setSetting('github_last_sync_at', new Date().toISOString())
+      setSetting('github_last_sync_count', String(seen.size))
+      setSetting('github_last_sync_error', '')
+
+      return { added, updated, total: seen.size, mode, rateLimit: lastRateLimit }
+    } catch (err) {
+      const msg = (err as Error).message || 'GitHub Star 同步失败'
+      setSetting('github_last_sync_error', msg)
+      throw err
+    }
+  }
+
+  activeSync = run().finally(() => { activeSync = null })
+  return activeSync
+}
+
+/** 调度器兼容入口：统一委托给 syncGithubStars（增量模式） */
 export async function fetchGithubStars(feed: Feed): Promise<number> {
-  const token = getGithubToken()
-  let page = 1
-  let added = 0
-  while (true) {
-    const res = await fetch(
-      `https://api.github.com/user/starred?per_page=100&page=${page}&sort=created&direction=desc`,
-      { headers: githubHeaders(token), signal: AbortSignal.timeout(60000) }
-    )
-    if (!res.ok) { markFeedFetched(feed.id, true); throw new Error(`github ${res.status}`) }
-
-    const data = await res.json() as StarEntry[]
-    if (!data.length) break
-
-    let newInPage = 0
-    for (const raw of data) {
-      const entry = normalizeEntry(raw)
-      if (entry) { if (writeStar(entry, 'GitHub Star')) { added++; newInPage++ } }
-    }
-
-    // 增量终止：本页全部已存在 → 后续更旧的页也不会有新数据，提前终止
-    if (newInPage === 0) break
-
-    // 只要有新数据就继续翻页（遇到全存在页自然会 break）
-    if (!hasNextPage(res.headers.get('link'))) break
-    await new Promise((r) => setTimeout(r, 500))
-    page++
+  try {
+    const r = await syncGithubStars({ mode: 'incremental' })
+    markFeedFetched(feed.id, false)
+    return r.added
+  } catch (err) {
+    markFeedFetched(feed.id, true, (err as Error).message)
+    throw err
   }
-
-  markFeedFetched(feed.id, false)
-  return added
-}
-
-/**
- * IPC 入口：按用户名拉取 starred 仓库（无 Token 也可用公开 API，速率 60 次/小时）。
- * 增量同步：sort=created&direction=desc 从新到旧分页拉取，当一整页全是已存在的 star 时提前终止。
- * 返回 { added, total }。onProgress 回调在每拉完一页时触发，供 UI 实时显示进度。
- */
-export async function fetchStarsByUsername(
-  username: string,
-  onProgress?: (fetched: number, page: number) => void
-): Promise<{ added: number; total: number }> {
-  const token = getGithubToken()
-  let page = 1
-  let added = 0
-  const seen = new Set<string>()
-  while (true) {
-    const url = `https://api.github.com/users/${encodeURIComponent(username)}/starred?per_page=100&page=${page}&sort=created&direction=desc`
-    const res = await fetch(url, { headers: githubHeaders(token), signal: AbortSignal.timeout(60000) })
-    if (res.status === 403) throw new Error('GitHub API 速率超限（60 次/小时），可在系统配置填入 Token 提升额度')
-    if (res.status === 429) {
-      const retry = res.headers.get('retry-after')
-      throw new Error(`GitHub API 速率超限（429），${retry ? `请等待 ${retry} 秒后重试` : '请稍后重试'}`)
-    }
-    if (!res.ok) throw new Error('GitHub API 错误 ' + res.status)
-
-    const data = await res.json() as StarEntry[]
-    if (!data.length) break
-
-    let newInPage = 0
-    for (const raw of data) {
-      const entry = normalizeEntry(raw)
-      if (!entry || !entry.repo.html_url) continue
-      if (seen.has(entry.repo.html_url)) continue
-      seen.add(entry.repo.html_url)
-      if (writeStar(entry, 'GitHub ★')) { added++; newInPage++ }
-    }
-    // 每拉完一页通知前端进度
-    onProgress?.(seen.size, page)
-
-    // 增量终止：本页没有新增条目 → 后续更旧的页也不会有新数据，提前终止
-    if (newInPage === 0) break
-
-    if (!hasNextPage(res.headers.get('link'))) break
-    // 页间暂停：避免连续请求触发 GitHub 限流，给 storeCover 并发下载留出网络带宽
-    await new Promise((r) => setTimeout(r, 500))
-    page++
-  }
-  return { added, total: seen.size }
 }
