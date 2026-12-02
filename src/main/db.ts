@@ -633,12 +633,18 @@ function buildListWhere(view: View, search: string, sourceType: string | null, s
   if (sourceType && sourceType !== '__search_all__') {
     conds.push('i.source_type = ?'); args.push(sourceType)
   } else if (sourceType !== '__search_all__') {
-    // GitHub ★ / Twitter 书签是独立侧栏集合，不混入 RSS 类视图（含「全部」/「未读」），避免主阅读流被污染
-    conds.push("i.source_type NOT IN ('github','x_bookmark')")
-    if (view === 'rss') { conds.push("i.status = 'inbox' AND i.is_read = 0 AND i.kind = 'article'") }
-    else if (view === 'podcast') { conds.push("i.status = 'inbox' AND i.is_read = 0 AND i.kind = 'podcast'") }
-    else if (view === 'video') { conds.push("i.status = 'inbox' AND i.is_read = 0 AND i.kind = 'video'") }
-    else if (view !== 'all') { conds.push('i.status = ?'); args.push(view) }
+    if (view === 'later' || view === 'favorite') {
+      // 「稍后读」与「标星收藏」跨来源聚合（包含 GitHub ★ 与 X 书签），形成统一知识漏斗
+      conds.push('i.status = ?'); args.push(view)
+    } else {
+      // GitHub ★ / X 书签是独立侧栏集合，不混入 RSS 订阅流（含「全部」/「未读」），避免主阅读流被淹没
+      conds.push("i.source_type NOT IN ('github','x_bookmark')")
+      // 「未读订阅（rss）」统一包含所有未读订阅（图文/播客/视频），不再强拆孤岛；播客/视频作为按需筛选态
+      if (view === 'rss') { conds.push("i.status = 'inbox' AND i.is_read = 0") }
+      else if (view === 'podcast') { conds.push("i.status = 'inbox' AND i.is_read = 0 AND i.kind = 'podcast'") }
+      else if (view === 'video') { conds.push("i.status = 'inbox' AND i.is_read = 0 AND i.kind = 'video'") }
+      else if (view !== 'all') { conds.push('i.status = ?'); args.push(view) }
+    }
   }
   // 按订阅源名称（source_name，即 feed.name）筛选；与上方视图条件叠加
   if (sourceName) { conds.push('i.source_name = ?'); args.push(sourceName) }
@@ -679,11 +685,11 @@ export function getItem(id: number): Item | undefined {
 export function counts(): Record<View, number> {
   const row = db.prepare(`
     SELECT
-      COALESCE(SUM(CASE WHEN status = 'inbox' AND is_read = 0 AND kind = 'article' AND source_type NOT IN ('github','x_bookmark') THEN 1 ELSE 0 END), 0) AS rss,
+      COALESCE(SUM(CASE WHEN status = 'inbox' AND is_read = 0 AND source_type NOT IN ('github','x_bookmark') THEN 1 ELSE 0 END), 0) AS rss,
       COALESCE(SUM(CASE WHEN status = 'inbox' AND is_read = 0 AND kind = 'podcast' AND source_type NOT IN ('github','x_bookmark') THEN 1 ELSE 0 END), 0) AS podcast,
       COALESCE(SUM(CASE WHEN status = 'inbox' AND is_read = 0 AND kind = 'video' AND source_type NOT IN ('github','x_bookmark') THEN 1 ELSE 0 END), 0) AS video,
-      COALESCE(SUM(CASE WHEN status = 'later' AND source_type NOT IN ('github','x_bookmark') THEN 1 ELSE 0 END), 0) AS later,
-      COALESCE(SUM(CASE WHEN status = 'favorite' AND source_type NOT IN ('github','x_bookmark') THEN 1 ELSE 0 END), 0) AS favorite,
+      COALESCE(SUM(CASE WHEN status = 'later' THEN 1 ELSE 0 END), 0) AS later,
+      COALESCE(SUM(CASE WHEN status = 'favorite' THEN 1 ELSE 0 END), 0) AS favorite,
       COALESCE(SUM(CASE WHEN status = 'archived' AND source_type NOT IN ('github','x_bookmark') THEN 1 ELSE 0 END), 0) AS archived,
       COALESCE(SUM(CASE WHEN source_type NOT IN ('github','x_bookmark') THEN 1 ELSE 0 END), 0) AS "all"
     FROM items

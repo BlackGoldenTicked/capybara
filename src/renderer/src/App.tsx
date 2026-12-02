@@ -7,7 +7,6 @@ import { QuickAdd } from './components/QuickAdd'
 import { CommandSearch } from './components/CommandSearch'
 import { BoardView } from './components/BoardView'
 import { SettingsView } from './components/SettingsView'
-import { FeedsPanel } from './components/FeedsPanel'
 import { BookmarkView } from './components/BookmarkView'
 import { Icon } from './components/icons'
 import { pressBtn } from './lib/press'
@@ -28,28 +27,26 @@ class ErrorBoundary extends Component<{ children: ReactNode }, { err: Error | nu
   }
 }
 
-type DividerWhich = 'side' | 'feed' | 'list'
+type DividerWhich = 'side' | 'list'
 interface DragState { which: DividerWhich; startX: number; startW: number }
 
 export default function App() {
-  const { screen, load, loadFeeds, loadBoards, moveSelection, setStatus, selectedId, items, setQuickAddOpen, setCmdkOpen, toast: toastMsg, view, activeSourceType, developerMode, zenMode, exitZenMode, settingsOpen, closeSettings } = useStore()
+  const { screen, load, loadFeeds, loadBoards, moveSelection, setStatus, selectedId, items, itemsLoading, syncState, setSyncState, ghSyncing, feeds, openSettings, setQuickAddOpen, setCmdkOpen, toast: toastMsg, toastAction, developerMode, zenMode, toggleZenMode, exitZenMode, settingsOpen, closeSettings, refreshAll } = useStore()
   const dragRef = useRef<DragState | null>(null)
 
-  const [sideW, setSideW] = useState(196)
+  const [sideW, setSideW] = useState(216)
   const [listW, setListW] = useState(320)
-  const [feedW, setFeedW] = useState(188)
   const [sideCollapsed, setSideCollapsed] = useState(false)
-  const [sideHidden, setSideHidden] = useState(false)
   const [dragging, setDragging] = useState(false)
+  const [refreshingAll, setRefreshingAll] = useState(false)
   const [version, setVersion] = useState('')
 
   useEffect(() => {
     void load(); void loadFeeds(); void loadBoards()
     void useStore.getState().initAppearance()
     // 恢复上次布局宽度
-    void (window.capybara.invoke('settings:get', 'side_w') as Promise<string>).then((r) => { const n = Number(r); if (n >= 120) setSideW(n) })
+    void (window.capybara.invoke('settings:get', 'side_w') as Promise<string>).then((r) => { const n = Number(r); if (n >= 150) setSideW(n) })
     void (window.capybara.invoke('settings:get', 'list_w') as Promise<string>).then((r) => { const n = Number(r); if (n >= 260) setListW(n) })
-    void (window.capybara.invoke('settings:get', 'feed_w') as Promise<string>).then((r) => { const n = Number(r); if (n >= 140) setFeedW(n) })
     void (window.capybara.invoke('settings:get', 'side_collapsed') as Promise<string>).then((r) => { if (r === '1') setSideCollapsed(true) })
     void (window.capybara.invoke('app:version') as Promise<string>).then((r) => setVersion(r || ''))
     // 启动时自动拉取 GitHub Star：开启了自动同步且已配置访问凭证（Token）时做一次增量同步
@@ -83,7 +80,9 @@ export default function App() {
   useEffect(() => {
     const cb = () => { void useStore.getState().load(); void useStore.getState().loadFeeds() }
     window.capybara.onSourcesUpdated(cb)
-  }, [])
+    const offSync = window.capybara.onSyncState((st) => setSyncState(st))
+    return () => offSync()
+  }, [setSyncState])
 
   // Cmd+K / Ctrl+K：弹出全局搜索
   useEffect(() => {
@@ -165,7 +164,7 @@ export default function App() {
   }, [])
 
   const onDividerDown = (which: DividerWhich) => (e: ReactPointerEvent) => {
-    dragRef.current = { which, startX: e.clientX, startW: which === 'side' ? sideW : which === 'feed' ? feedW : listW }
+    dragRef.current = { which, startX: e.clientX, startW: which === 'side' ? (sideCollapsed ? 56 : sideW) : listW }
     setDragging(true)
     ;(e.currentTarget as HTMLElement).setPointerCapture(e.pointerId)
   }
@@ -175,12 +174,10 @@ export default function App() {
     const dx = e.clientX - d.startX
     if (d.which === 'side') {
       const nw = d.startW + dx
-      if (nw <= 96) { setSideCollapsed(true); setSideW(56) }
-      else { setSideCollapsed(false); setSideW(Math.min(320, Math.max(130, nw))) }
-    } else if (d.which === 'feed') {
-      setFeedW(Math.min(280, Math.max(140, d.startW + dx)))
+      if (nw <= 96) { setSideCollapsed(true) }
+      else { setSideCollapsed(false); setSideW(Math.min(320, Math.max(160, nw))) }
     } else {
-      setListW(Math.min(400, Math.max(260, d.startW + dx)))
+      setListW(Math.min(420, Math.max(260, d.startW + dx)))
     }
   }
   const onDividerUp = () => {
@@ -190,38 +187,93 @@ export default function App() {
     if (!d) return
     void window.capybara.invoke('settings:set', 'side_w', String(sideW))
     void window.capybara.invoke('settings:set', 'list_w', String(listW))
-    void window.capybara.invoke('settings:set', 'feed_w', String(feedW))
     void window.capybara.invoke('settings:set', 'side_collapsed', sideCollapsed ? '1' : '0')
+  }
+
+  const toggleSidebarCollapsed = () => {
+    setSideCollapsed((prev) => {
+      const next = !prev
+      void window.capybara.invoke('settings:set', 'side_collapsed', next ? '1' : '0')
+      return next
+    })
+  }
+
+  const handleRefreshAll = async () => {
+    if (refreshingAll) return
+    setRefreshingAll(true)
+    try { await refreshAll() } finally { setRefreshingAll(false) }
   }
 
   const sidebarStyle: CSSProperties = { width: sideCollapsed ? 56 : sideW }
 
-  // 订阅源栏（第四栏）仅在与 RSS 订阅源相关的视图显示：
-  // RSS / 稍后读 / 已收藏 / 全部（activeSourceType 为 null），
-  // 在 GitHub★ / Twitter 书签（按来源筛选）与「归档」中隐藏。
-  const showFeeds = activeSourceType == null && view !== 'archived'
-
   // Zen 模式下隐藏全部左侧列
   const isZen = zenMode && screen === 'library'
+  const isBusyTop = itemsLoading || syncState.syncing || ghSyncing || refreshingAll
+  const failedFeedCount = feeds.filter((f) => f.type === 'rss' && f.error_count > 0).length
 
   return (
     <div className="app">
       <div className="titlebar">
-        <button className="titlebar-hamburger" title={sideHidden ? '展开侧边栏' : '收起侧边栏'}
-          {...pressBtn(() => setSideHidden((v) => !v))}>
-          <Icon name={sideHidden ? 'panelLeftOpen' : 'panelLeftClose'} size={16} />
+        {isBusyTop && <div className="top-progress" aria-label="加载中" />}
+        <div className="tb-left">
+          <button className="titlebar-hamburger" title={sideCollapsed ? '展开侧边栏' : '收起为图标轨'}
+            {...pressBtn(toggleSidebarCollapsed)}>
+            <Icon name={sideCollapsed ? 'panelLeftOpen' : 'panelLeftClose'} size={16} />
+          </button>
+        </div>
+
+        <button className="tb-cmd" title="全局搜索与快速跳转 (⌘K)" {...pressBtn(() => setCmdkOpen(true))}>
+          <Icon name="search" size={13} />
+          <span>搜索文章、Star、书签或跳转…</span>
+          <kbd>⌘K</kbd>
         </button>
-        <span className="hint">{version || 'v0.7.6'}</span>
+
+        <div className="tb-right">
+          {/* 全局实时同步状态胶囊：明确告知用户正在同步 / 已就绪 / 有异常源 */}
+          {syncState.syncing ? (
+            <span className="tb-sync-pill syncing" title="后台正在同步订阅源">
+              <span className="sync-dot" />
+              同步中 {syncState.total > 0 ? `${syncState.done}/${syncState.total}` : '…'}
+            </span>
+          ) : ghSyncing ? (
+            <span className="tb-sync-pill syncing" title="正在同步 GitHub">
+              <span className="sync-dot" />
+              GitHub 同步中…
+            </span>
+          ) : failedFeedCount > 0 ? (
+            <button className="tb-sync-pill warn" title="点击前往订阅源管理查看异常原因" onClick={() => openSettings('rss')}>
+              <span className="sync-dot" />
+              {failedFeedCount} 个源异常
+            </button>
+          ) : (
+            <span className="tb-sync-pill ok" title={syncState.lastSyncAt ? `上次同步：${new Date(syncState.lastSyncAt).toLocaleTimeString('zh-CN')}` : '本地数据已就绪'}>
+              <span className="sync-dot" />
+              已就绪
+            </span>
+          )}
+
+          <button className="tb-btn" title="快速收集链接 (N)" {...pressBtn(() => setQuickAddOpen(true))}>
+            <Icon name="plus" size={14} />
+            <span>收集</span>
+          </button>
+          <button className="tb-btn" title="全部刷新 (R)" disabled={refreshingAll || syncState.syncing} {...pressBtn(() => void handleRefreshAll())}>
+            <Icon name="refresh" size={14} className={(refreshingAll || syncState.syncing) ? 'spin' : ''} />
+          </button>
+          {screen === 'library' && (
+            <button className={`tb-btn ${isZen ? 'active' : ''}`} title={isZen ? '退出专注阅读 (Esc)' : '专注阅读'} {...pressBtn(toggleZenMode)}>
+              <Icon name="maximize" size={14} />
+            </button>
+          )}
+          <span className="hint">{version || 'v0.7.235'}</span>
+        </div>
       </div>
       <div className="main">
-        {!isZen && !sideHidden && <Sidebar collapsed={sideCollapsed} style={sidebarStyle} dragging={dragging} />}
-        {!isZen && !sideHidden && <div className="divider v" onPointerDown={onDividerDown('side')} onPointerMove={onDividerMove} onPointerUp={onDividerUp} />}
+        {!isZen && <Sidebar collapsed={sideCollapsed} style={sidebarStyle} dragging={dragging} />}
+        {!isZen && <div className="divider v" onPointerDown={onDividerDown('side')} onPointerMove={onDividerMove} onPointerUp={onDividerUp} />}
         <div className="content">
           <ErrorBoundary>
             {screen === 'library' && (
               <>
-                {!isZen && showFeeds && <FeedsPanel width={feedW} />}
-                {!isZen && showFeeds && <div className="divider v" onPointerDown={onDividerDown('feed')} onPointerMove={onDividerMove} onPointerUp={onDividerUp} />}
                 {!isZen && <div className="list-pane" style={{ width: listW }}>
                   <ItemList />
                 </div>}
@@ -235,9 +287,16 @@ export default function App() {
         </div>
       </div>
       <QuickAdd />
-<CommandSearch />
+      <CommandSearch />
       {settingsOpen && <ErrorBoundary><SettingsView /></ErrorBoundary>}
-      {toastMsg && <div className="toast">{toastMsg}</div>}
+      {toastMsg && (
+        <div className="toast">
+          <span>{toastMsg}</span>
+          {toastAction && (
+            <button className="toast-action" onClick={toastAction.onClick}>{toastAction.label}</button>
+          )}
+        </div>
+      )}
       {developerMode && <NetPanel />}
     </div>
   )

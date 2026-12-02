@@ -9,11 +9,11 @@ import { DbView } from './DbView'
 import { DiagPanel } from './DiagPanel'
 import { press, pressBtn } from '../lib/press'
 import {
-  THEME_OPTIONS, COLOR_THEMES,
-  uiFontStack,
-  type ThemeMode, type ColorThemeKey, type FontWeight
+  THEME_OPTIONS, COLOR_THEMES, READING_FONT_OPTIONS,
+  readingFontStack,
+  type ThemeMode, type ColorThemeKey, type FontWeight, type ReadingLineHeight, type ReadingWidth
 } from '../lib/appearance'
-import { listIconThemes, resolveIconFrom } from '../lib/icon-themes'
+import { listIconThemes, resolveIconFrom, ensureIconThemeLoaded } from '../lib/icon-themes'
 import { getMenuPaletteColors, listMenuPalettes } from '../lib/menu-palettes'
 import { listSoundThemes } from '../lib/sound-themes'
 import { previewSoundTheme } from '../lib/sound'
@@ -48,19 +48,53 @@ class TabErrorBoundary extends Component<{ children: ReactNode }, { err: Error |
   }
 }
 
-const TABS: Array<{ key: SettingsTab; label: string; icon: IconName }> = [
-  { key: 'appearance', label: '外观', icon: 'palette' },
-  { key: 'rss', label: 'RSS 订阅', icon: 'rss' },
-  { key: 'github', label: 'GitHub Star', icon: 'github' },
-  { key: 'twitter', label: 'X 书签', icon: 'twitter' },
-  { key: 'bookmarks', label: '浏览器收藏夹', icon: 'bookmark' },
-  { key: 'actions', label: '数据管理', icon: 'archived' },
-  { key: 'ai', label: 'AI 模型', icon: 'sparkles' },
-  { key: 'shortcuts', label: '快捷键', icon: 'keyboard' },
-  { key: 'data', label: '数据查看', icon: 'book' },
-  { key: 'diag', label: '刷新诊断', icon: 'activity' },
-  { key: 'thanks', label: '致谢', icon: 'heart' }
+const TAB_GROUPS: Array<{ title: string; items: Array<{ key: SettingsTab; label: string; icon: IconName }> }> = [
+  {
+    title: '常规与外观',
+    items: [
+      { key: 'appearance', label: '外观与排版', icon: 'palette' },
+      { key: 'shortcuts', label: '快捷键', icon: 'keyboard' }
+    ]
+  },
+  {
+    title: '数据源集成',
+    items: [
+      { key: 'rss', label: 'RSS 订阅', icon: 'rss' },
+      { key: 'github', label: 'GitHub', icon: 'github' },
+      { key: 'twitter', label: 'X 书签', icon: 'twitter' },
+      { key: 'bookmarks', label: '浏览器收藏夹', icon: 'bookmark' }
+    ]
+  },
+  {
+    title: '智能与数据',
+    items: [
+      { key: 'ai', label: 'AI 模型', icon: 'sparkles' },
+      { key: 'actions', label: '数据管理', icon: 'archived' }
+    ]
+  },
+  {
+    title: '高级与关于',
+    items: [
+      { key: 'data', label: '数据查看', icon: 'book' },
+      { key: 'diag', label: '刷新诊断', icon: 'activity' },
+      { key: 'thanks', label: '致谢', icon: 'heart' }
+    ]
+  }
 ]
+
+const TAB_META: Record<SettingsTab, { title: string; subtitle: string }> = {
+  appearance: { title: '外观与排版', subtitle: '定制主题色板、长文阅读排版与个性装饰，实时生效' },
+  shortcuts: { title: '快捷键', subtitle: '自定义全局与阅读视图快捷键，纯键盘高效流转' },
+  rss: { title: 'RSS 订阅', subtitle: '管理你的 RSS / Atom / JSON 订阅源，或从精选信源库一键发现' },
+  github: { title: 'GitHub', subtitle: '通过 Personal Access Token 同步你的 Star 仓库与 README' },
+  twitter: { title: 'X 书签', subtitle: '通过上传本地 JSON / CSV 导出文件同步 X（Twitter）书签' },
+  bookmarks: { title: '浏览器收藏夹', subtitle: '自动识别本机浏览器与多 Profile 收藏夹，支持 AI 自动归类' },
+  ai: { title: 'AI 模型', subtitle: '配置大语言模型接口，用于收藏夹智能归类等能力' },
+  actions: { title: '数据管理', subtitle: '本地数据库路径、导入导出、WebDAV 备份与归档清理' },
+  data: { title: '数据查看', subtitle: '只读检查本地 SQLite 数据表与记录' },
+  diag: { title: '刷新诊断', subtitle: '实时追踪各订阅源抓取状态、耗时与错误日志' },
+  thanks: { title: '致谢与开源', subtitle: '感谢构建 Capybara 所依赖的优秀开源项目' }
+}
 
 export function SettingsView() {
   const { settingsTab, setSettingsTab, refreshAll, closeSettings, menuPaletteId } = useStore()
@@ -68,35 +102,49 @@ export function SettingsView() {
   const navColors = getMenuPaletteColors(menuPaletteId)
   const navStyle = (name: IconName): React.CSSProperties | undefined =>
     navColors[name] ? { color: navColors[name] } : undefined
+  const meta = TAB_META[settingsTab]
 
   return (
-    <div className="settings-modal-mask" {...press(() => closeSettings())}>
-      <section className="settings settings-modal" onClick={(e) => e.stopPropagation()} onPointerDown={(e) => e.stopPropagation()}>
+    <div className="settings-modal-mask" onMouseDown={(e) => { if (e.target === e.currentTarget) closeSettings() }}>
+      <section className="settings settings-modal" onMouseDown={(e) => e.stopPropagation()}>
         <nav className="settings-nav">
-          {TABS.map((t) => (
-            <button key={t.key} className={`set-nav ${settingsTab === t.key ? 'active' : ''}`} {...pressBtn(() => setSettingsTab(t.key))}>
-              <Icon name={t.icon} size={16} style={navStyle(t.icon)} />
-              <span>{t.label}</span>
-            </button>
+          <div className="set-nav-brand">系统设置</div>
+          {TAB_GROUPS.map((g) => (
+            <div key={g.title} className="set-nav-group">
+              <div className="set-nav-group-title">{g.title}</div>
+              {g.items.map((t) => (
+                <button key={t.key} className={`set-nav ${settingsTab === t.key ? 'active' : ''}`} {...pressBtn(() => setSettingsTab(t.key))}>
+                  <Icon name={t.icon} size={15} style={navStyle(t.icon)} />
+                  <span>{t.label}</span>
+                </button>
+              ))}
+            </div>
           ))}
         </nav>
         <div className="settings-panel">
-          <TabErrorBoundary key={settingsTab}>
-            {settingsTab === 'appearance' && <AppearanceTab />}
-            {settingsTab === 'rss' && <RssManager />}
-            {settingsTab === 'github' && <GithubStarManager />}
-            {settingsTab === 'twitter' && <TwitterBookmarkManager />}
-            {settingsTab === 'bookmarks' && <BookmarkManager />}
-            {settingsTab === 'actions' && <ActionsTab onRefresh={refreshAll} />}
-            {settingsTab === 'ai' && <AiModelTab />}
-            {settingsTab === 'shortcuts' && <ShortcutsTab />}
-            {settingsTab === 'data' && <DbView />}
-            {settingsTab === 'diag' && <DiagPanel />}
-            {settingsTab === 'thanks' && <ThanksTab />}
-          </TabErrorBoundary>
+          <header className="set-page-head">
+            <div className="set-page-head-text">
+              <h2 className="set-page-title">{meta.title}</h2>
+              <p className="set-page-sub">{meta.subtitle}</p>
+            </div>
+            <button className="settings-close" title="关闭设置 (Esc)" {...pressBtn(() => closeSettings())}><Icon name="close" size={16} /></button>
+          </header>
+          <div className="settings-panel-body">
+            <TabErrorBoundary key={settingsTab}>
+              {settingsTab === 'appearance' && <AppearanceTab />}
+              {settingsTab === 'rss' && <RssManager />}
+              {settingsTab === 'github' && <GithubStarManager />}
+              {settingsTab === 'twitter' && <TwitterBookmarkManager />}
+              {settingsTab === 'bookmarks' && <BookmarkManager />}
+              {settingsTab === 'actions' && <ActionsTab onRefresh={refreshAll} />}
+              {settingsTab === 'ai' && <AiModelTab />}
+              {settingsTab === 'shortcuts' && <ShortcutsTab />}
+              {settingsTab === 'data' && <DbView />}
+              {settingsTab === 'diag' && <DiagPanel />}
+              {settingsTab === 'thanks' && <ThanksTab />}
+            </TabErrorBoundary>
+          </div>
         </div>
-        {/* 关闭按钮：弹窗最右上角（与面板右缘滚动条同侧） */}
-        <button className="settings-close" title="关闭设置" {...pressBtn(() => closeSettings())}><Icon name="close" size={16} /></button>
       </section>
     </div>
   )
@@ -134,9 +182,14 @@ function AppearanceTab() {
     updateAppearance({ fontScale: clamped / FONT_BASE_PX })
   }
   const [, themeTick] = useState(0)
+  const [, iconReadyTick] = useState(0)
 
-  // Feature1：仅在用户主动切换颜色主题后，才将选中卡片滚入可视区域；
-  // 首次挂载跳过，避免打开「系统配置」时页面被自动滚到下方（音效库/UI 配色），遮挡顶部的「图标库」。
+  // 进入外观页时按需加载精选图标库以便卡片预览（不阻塞首屏 bundle）
+  useEffect(() => {
+    void Promise.all(iconThemes.map((t) => ensureIconThemeLoaded(t.id))).then(() => iconReadyTick((n) => n + 1))
+  }, [])
+
+  // 仅在用户主动切换颜色主题后，才将选中卡片滚入可视区域
   const prevColorThemeRef = useRef(appearance.colorTheme)
   useEffect(() => {
     if (prevColorThemeRef.current === appearance.colorTheme) return
@@ -149,17 +202,157 @@ function AppearanceTab() {
 
   const currentStyle =
     appearance.colorTheme === 'none'
-      ? { label: '默认', preview: 'linear-gradient(135deg,#f1f0eb,#d8d6ce)' }
-      : COLOR_THEMES.find((s) => s.key === appearance.colorTheme) ?? { label: '默认', preview: 'linear-gradient(135deg,#f1f0eb,#d8d6ce)' }
+      ? { label: '松石纸白（默认）', preview: 'linear-gradient(135deg,#2d4739,#faf9f5)' }
+      : COLOR_THEMES.find((s) => s.key === appearance.colorTheme) ?? { label: '松石纸白（默认）', preview: 'linear-gradient(135deg,#2d4739,#faf9f5)' }
 
   return (
     <div className="set-scroll">
+      {/* 1. 主题模式与 UI 配色（最高频，置顶） */}
+      <div className="set-card">
+        <div className="src-head-row">
+          <p className="src-label">主题与界面配色</p>
+          <span className="cur-chip"><span className="cur-swatch" style={{ background: currentStyle.preview }} />{currentStyle.label}</span>
+        </div>
+        <div className="seg" style={{ marginBottom: 14 }}>
+          {THEME_OPTIONS.map((o) => (
+            <button key={o.key} className={`seg-btn ${appearance.theme === o.key ? 'active' : ''}`} onClick={() => setTheme(o.key)}>{o.label}</button>
+          ))}
+        </div>
+        <p className="src-hint">精选 6 套高对比度界面配色（默认「松石纸白」兼顾纸张质感与护眼对比度），浅色/深色模式自动双态适配。</p>
+        <div className="style-grid" ref={styleGridRef}>
+          <button className={`style-opt ${appearance.colorTheme === 'none' ? 'active' : ''}`}
+            onClick={(e) => { setColorTheme('none'); e.currentTarget.focus() }}>
+            <span className="style-preview" style={{ background: 'linear-gradient(135deg,#2d4739,#faf9f5)' }} />
+            <span className="style-name">松石纸白</span>
+          </button>
+          {COLOR_THEMES.map((s) => (
+            <button key={s.key} className={`style-opt ${appearance.colorTheme === s.key ? 'active' : ''}`}
+              onClick={(e) => { setColorTheme(s.key); e.currentTarget.focus() }}>
+              <span className="style-preview" style={{ background: s.preview }} />
+              <span className="style-name">{s.label}</span>
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {/* 2. 阅读排版与字体（界面字体与阅读字体分离） */}
+      <div className="set-card">
+        <p className="src-label">阅读排版与字体</p>
+        <p className="src-hint">界面字体保持系统原生清晰，以下设置专注优化长文阅读体验（也可在阅读栏右上角点击「Aa」实时调节）。</p>
+        <label className="src-row" style={{ marginBottom: 10 }}>阅读字体
+          <div className="seg">
+            {READING_FONT_OPTIONS.map((o) => (
+              <button key={o.key} className={`seg-btn ${appearance.readingFont === o.key ? 'active' : ''}`}
+                onClick={() => updateAppearance({ readingFont: o.key })}>{o.label}</button>
+            ))}
+          </div>
+        </label>
+        {appearance.readingFont === 'custom' && (
+          <label className="src-row" style={{ marginBottom: 10 }}>自定义系统字体
+            <select value={appearance.fontFamily}
+              onChange={(e) => updateAppearance({ fontFamily: e.target.value })}>
+              <option value="">系统默认</option>
+              {systemFonts.map((f) => <option key={f} value={f}>{f}</option>)}
+            </select>
+          </label>
+        )}
+        <div className="src-row" style={{ marginBottom: 6, justifyContent: 'space-between' }}>
+          <span>正文字号</span>
+          <span className="fs-pill" aria-live="polite">{fontPx}px</span>
+        </div>
+        <div className="font-size-slider-wrap" style={{ marginBottom: 12 }}>
+          <span className="fs-label-min">小</span>
+          <DsSlider
+            min={FONT_MIN_PX}
+            max={FONT_MAX_PX}
+            step={1}
+            value={fontPx}
+            onChange={setFontPx}
+            formatValue={(v) => `${v}px`}
+            showTicks={true}
+            className="flex-1"
+            aria-label="字号"
+          />
+          <span className="fs-label-max">大</span>
+        </div>
+        <div
+          className="font-preview-box"
+          style={{
+            padding: '10px 14px',
+            borderRadius: 'var(--ds-radius-md, 12px)',
+            backgroundColor: 'var(--ds-on-surface, rgba(127, 127, 127, 0.06))',
+            fontSize: `${fontPx}px`,
+            fontFamily: readingFontStack(appearance.readingFont, appearance.fontFamily),
+            fontWeight: appearance.fontWeight === 'thin' ? 350 : 400,
+            marginBottom: 12,
+            transition: 'font-size var(--ds-motion-soft, 240ms ease)'
+          }}
+        >
+          <p style={{ color: 'var(--ds-text-primary)', lineHeight: 1.75, margin: 0 }}>
+            这是阅读正文预览效果：敏捷捕获，从容阅读。沉淀个人知识管道。
+          </p>
+        </div>
+        <div className="src-grid-2">
+          <label className="src-row">行距
+            <div className="seg">
+              {([['compact', '紧凑'], ['normal', '标准'], ['relaxed', '宽松']] as Array<[ReadingLineHeight, string]>).map(([k, lbl]) => (
+                <button key={k} className={`seg-btn ${appearance.readingLineHeight === k ? 'active' : ''}`}
+                  onClick={() => updateAppearance({ readingLineHeight: k })}>{lbl}</button>
+              ))}
+            </div>
+          </label>
+          <label className="src-row">栏宽
+            <div className="seg">
+              {([['narrow', '窄'], ['medium', '适中'], ['wide', '宽']] as Array<[ReadingWidth, string]>).map(([k, lbl]) => (
+                <button key={k} className={`seg-btn ${appearance.readingWidth === k ? 'active' : ''}`}
+                  onClick={() => updateAppearance({ readingWidth: k })}>{lbl}</button>
+              ))}
+            </div>
+          </label>
+        </div>
+        <label className="src-row" style={{ marginTop: 10 }}>正文字重
+          <div className="seg">
+            {(['thin', 'normal'] as FontWeight[]).map((w) => (
+              <button key={w} className={`seg-btn ${appearance.fontWeight === w ? 'active' : ''}`}
+                style={{ fontWeight: w === 'thin' ? 350 : 400 }}
+                onClick={() => setFontWeight(w)}>{w === 'thin' ? '偏细' : '常规'}</button>
+            ))}
+          </div>
+        </label>
+      </div>
+
+      {/* 3. 阅读纸感配色 */}
+      <div className="set-card">
+        <div className="src-head-row">
+          <p className="src-label">阅读纸感配色</p>
+        </div>
+        <p className="src-hint">专为长文阅读设计的 6 套纸感 / 护眼配色，仅作用于阅读正文区域；也支持导入自定义 JSON 配色。</p>
+        <div className="src-actions" style={{ marginBottom: 10 }}>
+          <button onClick={async () => {
+            const r = await window.capybara.invoke('readingTheme:import') as {
+              ok: boolean; error?: string;
+              theme?: { name: string; mode: 'dark' | 'light'; colors: Record<string, string> }
+            }
+            if (!r.ok) { if (r.error && r.error !== '已取消') showToast('导入失败：' + r.error); return }
+            const id = `custom-${Date.now()}`
+            upsertCustomReadingTheme({ id, name: r.theme!.name, mode: r.theme!.mode, colors: r.theme!.colors })
+            setReadingTheme(id)
+            themeTick((t) => t + 1)
+            showToast('已导入配色：' + r.theme!.name)
+          }}><Icon name="upload" size={14} /> 导入配色</button>
+        </div>
+        <div className="reading-theme-grid">
+          {renderReadingThemes(appearance.readingTheme, (id) => setReadingTheme(id))}
+        </div>
+      </div>
+
+      {/* 4. 个性装饰：图标库 / 菜单配色 / 音效 / 应用图标 */}
       <div className="set-card">
         <div className="src-head-row">
           <p className="src-label">图标库</p>
           <span className="cur-chip">{iconThemes.find((t) => t.id === iconThemeId)?.label || 'Lucide 线性'}</span>
         </div>
-        <p className="src-hint">不同设计语言的图标集，点击卡片即时全局生效。各卡片预览的是同一组图标，便于横向对比风格差异。</p>
+        <p className="src-hint">精选 4 套互补设计语言（按需懒加载，不拖慢启动），点击卡片即时全局生效。</p>
         <div className="lib-grid">
           {iconThemes.map((t) => (
             <button key={t.id} className={`lib-opt ${iconThemeId === t.id ? 'active' : ''}`}
@@ -184,7 +377,7 @@ function AppearanceTab() {
           <p className="src-label">菜单配色</p>
           <span className="cur-chip">{menuPalettes.find((p) => p.id === menuPaletteId)?.label || '默认'}</span>
         </div>
-        <p className="src-hint">为侧边栏菜单图标上色。默认跟随界面配色；七套多彩方案为每个菜单项分配独立颜色，点击卡片即时生效。与图标库组合使用，形状与颜色互不影响。</p>
+        <p className="src-hint">为侧边栏图标上色。默认跟随界面配色保持克制；也可以选择多彩方案区分不同功能模块。</p>
         <div className="lib-grid">
           {menuPalettes.map((p) => (
             <button key={p.id} className={`lib-opt ${menuPaletteId === p.id ? 'active' : ''}`}
@@ -265,126 +458,13 @@ function AppearanceTab() {
             </button>
           ))}
         </div>
-        <p className="src-hint" style={{ marginTop: 8 }}>克制的合成音：点击、切换、收藏、打开外链等交互反馈。首次需一次点击以解锁音频。</p>
-      </div>
-
-      <div className="set-card">
-        <p className="src-label">主题</p>
-        <div className="seg">
-          {THEME_OPTIONS.map((o) => (
-            <button key={o.key} className={`seg-btn ${appearance.theme === o.key ? 'active' : ''}`} onClick={() => setTheme(o.key)}>{o.label}</button>
-          ))}
-        </div>
-      </div>
-
-      <div className="set-card">
-        <div className="src-head-row">
-          <p className="src-label">UI 配色</p>
-          <span className="cur-chip"><span className="cur-swatch" style={{ background: currentStyle.preview }} />{currentStyle.label}</span>
-        </div>
-        <p className="src-hint">界面整面配色：选择后主强调色（按钮/选中态/聚焦环）随之切换。</p>
-        <div className="style-grid" ref={styleGridRef}>
-          <button className={`style-opt ${appearance.colorTheme === 'none' ? 'active' : ''}`}
-            onClick={(e) => { setColorTheme('none'); e.currentTarget.focus() }}>
-            <span className="style-preview" style={{ background: 'linear-gradient(135deg,#f1f0eb,#d8d6ce)' }} />
-            <span className="style-name">默认</span>
-          </button>
-          {COLOR_THEMES.map((s) => (
-            <button key={s.key} className={`style-opt ${appearance.colorTheme === s.key ? 'active' : ''}`}
-              onClick={(e) => { setColorTheme(s.key); e.currentTarget.focus() }}>
-              <span className="style-preview" style={{ background: s.preview }} />
-              <span className="style-name">{s.label}</span>
-            </button>
-          ))}
-        </div>
-      </div>
-
-      <div className="set-card">
-        <p className="src-label">字体</p>
-        <label className="src-row" style={{ marginBottom: 10 }}>全局字体
-          <select value={appearance.fontFamily}
-            onChange={(e) => updateAppearance({ fontFamily: e.target.value })}>
-            <option value="">系统默认</option>
-            {systemFonts.map((f) => <option key={f} value={f}>{f}</option>)}
-          </select>
-        </label>
-        <div className="src-row" style={{ marginBottom: 6, justifyContent: 'space-between' }}>
-          <span>字号</span>
-          <span className="fs-pill" aria-live="polite">{fontPx}px</span>
-        </div>
-        <div className="font-size-slider-wrap" style={{ marginBottom: 12 }}>
-          <span className="fs-label-min">小</span>
-          <DsSlider
-            min={FONT_MIN_PX}
-            max={FONT_MAX_PX}
-            step={1}
-            value={fontPx}
-            onChange={setFontPx}
-            formatValue={(v) => `${v}px`}
-            showTicks={true}
-            className="flex-1"
-            aria-label="字号"
-          />
-          <span className="fs-label-max">大</span>
-        </div>
-        <div
-          className="font-preview-box"
-          style={{
-            padding: '10px 14px',
-            borderRadius: 'var(--ds-radius-md, 12px)',
-            backgroundColor: 'var(--ds-on-surface, rgba(127, 127, 127, 0.06))',
-            fontSize: `${fontPx}px`,
-            fontFamily: uiFontStack(appearance.fontFamily),
-            fontWeight: appearance.fontWeight === 'thin' ? 300 : appearance.fontWeight === 'bold' ? 700 : 400,
-            marginBottom: 10,
-            transition: 'font-size var(--ds-motion-soft, 240ms ease)'
-          }}
-        >
-          <p style={{ color: 'var(--ds-text-primary)', lineHeight: 1.6, margin: 0 }}>
-            这是字号预览效果：敏捷捕获，从容阅读。沉淀个人知识管道。
-          </p>
-        </div>
-        <label className="src-row">字重
-          <div className="seg">
-            {(['thin', 'normal', 'bold'] as FontWeight[]).map((w) => (
-              <button key={w} className={`seg-btn ${appearance.fontWeight === w ? 'active' : ''}`}
-                style={{ fontWeight: w === 'thin' ? 300 : w === 'bold' ? 700 : 400 }}
-                onClick={() => setFontWeight(w)}>{w === 'thin' ? '细' : w === 'normal' ? '正常' : '粗'}</button>
-            ))}
-          </div>
-        </label>
-        <p className="src-hint">全局字体从系统已安装的全部字体中选择，字号为全局基础字号（13–18px，默认 14px），作用于全部界面与阅读正文。</p>
-      </div>
-
-      <div className="set-card">
-        <div className="src-head-row">
-          <p className="src-label">阅读配色</p>
-        </div>
-        <p className="src-hint">选择后仅改变正文阅读区域的配色，不影响左侧列表和设置等界面。新增配色只能通过「导入配色」加载 JSON 文件（含 name / mode / colors）。</p>
-        <div className="src-actions" style={{ marginBottom: 10 }}>
-          <button onClick={async () => {
-            const r = await window.capybara.invoke('readingTheme:import') as {
-              ok: boolean; error?: string;
-              theme?: { name: string; mode: 'dark' | 'light'; colors: Record<string, string> }
-            }
-            if (!r.ok) { if (r.error && r.error !== '已取消') showToast('导入失败：' + r.error); return }
-            const id = `custom-${Date.now()}`
-            upsertCustomReadingTheme({ id, name: r.theme!.name, mode: r.theme!.mode, colors: r.theme!.colors })
-            setReadingTheme(id)
-            themeTick((t) => t + 1)
-            showToast('已导入配色：' + r.theme!.name)
-          }}><Icon name="upload" size={14} /> 导入配色</button>
-        </div>
-        <div className="reading-theme-grid">
-          {renderReadingThemes(appearance.readingTheme, (id) => setReadingTheme(id))}
-        </div>
       </div>
 
       <div className="set-card">
         <div className="src-head-row">
           <p className="src-label">应用图标</p>
         </div>
-        <p className="src-hint">切换应用在 Dock 中显示的图标。将 PNG 图标放入 build/logos 目录后会自动出现在这里（建议 1024×1024，文件名作为图标名）。</p>
+        <p className="src-hint">切换应用在 Dock 中显示的图标（支持在 build/logos 中放置 1024×1024 PNG）。</p>
         {logos.length === 0 ? (
           <p className="src-hint">暂无内置图标，请将 PNG 文件放入 build/logos 目录。</p>
         ) : (
@@ -399,7 +479,6 @@ function AppearanceTab() {
           </div>
         )}
       </div>
-
     </div>
   )
 }

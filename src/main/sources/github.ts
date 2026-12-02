@@ -111,7 +111,7 @@ function writeStar(entry: { repo: RawRepo; starredAt?: string }): { inserted: bo
   const r = entry.repo
   const { id, changed, inserted } = upsertItem({
     source_type: 'github',
-    source_name: 'GitHub ★',
+    source_name: 'GitHub',
     url: r.html_url!,
     title: r.full_name ?? r.html_url!,
     author: r.owner?.login ?? '',

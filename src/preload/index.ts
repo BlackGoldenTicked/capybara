@@ -45,6 +45,12 @@ contextBridge.exposeInMainWorld('capybara', {
   onSourcesUpdated: (cb: () => void) => {
     ipcRenderer.on('sources:updated', () => cb())
   },
+  /** 订阅全局订阅源同步进度 */
+  onSyncState: (cb: (state: { syncing: boolean; done: number; total: number; added: number; failed: number; lastSyncAt?: string }) => void) => {
+    const handler = (_e: unknown, payload: { syncing: boolean; done: number; total: number; added: number; failed: number; lastSyncAt?: string }) => cb(payload)
+    ipcRenderer.on('sources:syncState', handler)
+    return () => ipcRenderer.removeListener('sources:syncState', handler)
+  },
   /** 订阅 GitHub Star 拉取进度（每拉完一页触发）；返回取消订阅函数防止重复注册泄漏 */
   onGithubProgress: (cb: (progress: { fetched: number; added: number; page: number; mode: 'incremental' | 'full' }) => void) => {
     const handler = (_e: unknown, payload: { fetched: number; added: number; page: number; mode: 'incremental' | 'full' }) => cb(payload)

@@ -195,9 +195,19 @@ export interface GithubSyncResult {
   rateLimit?: GithubRateLimit
 }
 
+export interface SyncProgressState {
+  syncing: boolean
+  done: number
+  total: number
+  added: number
+  failed: number
+  lastSyncAt?: string
+}
+
 interface CapybaraBridge {
   invoke(channel: string, ...args: unknown[]): Promise<unknown>
   onSourcesUpdated(cb: () => void): void
+  onSyncState(cb: (state: SyncProgressState) => void): () => void
   onGithubProgress(cb: (progress: GithubSyncProgress) => void): () => void
   /** 订阅 X 登录/书签导入进度 */
   onXProgress(cb: (progress: { phase: string; count: number }) => void): void

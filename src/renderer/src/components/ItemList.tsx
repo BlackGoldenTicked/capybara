@@ -32,10 +32,10 @@ function isFallbackPubDate(pub: string, fetch: string): boolean {
   } catch { return false }
 }
 
-// 信息流卡片高度（紧凑密度，标题 + 摘要 + 留白 ≈ 156px 可视区域）
-const ITEM_SIZE = 164
-// 列表视图行高（卡片式：标签/时间一行 + 标题两行 + 内边距 + 底部间距）
-const LIST_ITEM_SIZE = 88
+// 信息流卡片高度（紧凑信息密度，减少多余留白）
+const ITEM_SIZE = 144
+// 列表视图行高
+const LIST_ITEM_SIZE = 84
 
 interface RowData {
   items: ItemRow[]
@@ -56,14 +56,12 @@ function Row({ index, style, data }: ListChildComponentProps<RowData>) {
   const read = item.is_read === 1
   const stop = (e: React.MouseEvent) => { e.stopPropagation() }
 
-  const open = (e: React.PointerEvent) => { e.stopPropagation(); e.preventDefault(); data.onOpen(item.url) }
-  const toggleRead = (e: React.PointerEvent) => { e.stopPropagation(); e.preventDefault(); data.onToggleRead(item.id) }
-  const laterFn = (e: React.PointerEvent) => { e.stopPropagation(); e.preventDefault(); data.onLater(item.id) }
-  const favFn = (e: React.PointerEvent) => { e.stopPropagation(); e.preventDefault(); data.onFavorite(item.id) }
-  const del = (e: React.PointerEvent) => {
-    e.stopPropagation(); e.preventDefault()
-    data.onDelete(item.id)
-  }
+  const stopDown = (e: React.PointerEvent) => { e.stopPropagation() }
+  const open = (e: React.MouseEvent) => { e.stopPropagation(); data.onOpen(item.url) }
+  const toggleRead = (e: React.MouseEvent) => { e.stopPropagation(); data.onToggleRead(item.id) }
+  const laterFn = (e: React.MouseEvent) => { e.stopPropagation(); data.onLater(item.id) }
+  const favFn = (e: React.MouseEvent) => { e.stopPropagation(); data.onFavorite(item.id) }
+  const del = (e: React.MouseEvent) => { e.stopPropagation(); data.onDelete(item.id) }
 
   const dragProps = {
     draggable: true,
@@ -85,12 +83,12 @@ function Row({ index, style, data }: ListChildComponentProps<RowData>) {
             </span>
           </div>
           <div className="list-title">{item.title}</div>
-          <div className="list-actions" onClick={stop} onDragStart={stop}>
-            <button className="act" data-act="open" title="用系统默认浏览器打开" onPointerDown={open} onClick={stop}><Icon name="external" size={14} /></button>
-            <button className={`act ${read ? 'on' : ''}`} data-act="read" title={read ? '标记为未读' : '标记为已读'} onPointerDown={toggleRead} onClick={stop}><Icon name="check" size={14} /></button>
-            <button className={`act ${later ? 'on' : ''}`} data-act="later" title="稍后读" onPointerDown={laterFn} onClick={stop}><Icon name="later" size={14} /></button>
-            <button className={`act ${fav ? 'on' : ''}`} data-act="fav" title="收藏" onPointerDown={favFn} onClick={stop}><Icon name="favorite" size={14} fill={fav ? 'currentColor' : 'none'} /></button>
-            <button className="act danger" title="删除" onPointerDown={del} onClick={stop}><Icon name="trash" size={14} /></button>
+          <div className="list-actions" onClick={stop} onPointerDown={stopDown} onDragStart={stop}>
+            <button className="act" data-act="open" title="用系统默认浏览器打开" onClick={open}><Icon name="external" size={14} /></button>
+            <button className={`act ${read ? 'on' : ''}`} data-act="read" title={read ? '标记为未读' : '标记为已读'} onClick={toggleRead}><Icon name="check" size={14} /></button>
+            <button className={`act ${later ? 'on' : ''}`} data-act="later" title="稍后读" onClick={laterFn}><Icon name="later" size={14} /></button>
+            <button className={`act ${fav ? 'on' : ''}`} data-act="fav" title="标星收藏" onClick={favFn}><Icon name="favorite" size={14} fill={fav ? 'currentColor' : 'none'} /></button>
+            <button className="act danger" title="删除（可撤销）" onClick={del}><Icon name="trash" size={14} /></button>
           </div>
         </div>
       </div>
@@ -114,12 +112,12 @@ function Row({ index, style, data }: ListChildComponentProps<RowData>) {
           <p className="card-title">{item.title}</p>
           {item.summary && <p className="card-summary">{plainTextFromHtml(item.summary)}</p>}
 
-          <div className="card-actions" onClick={stop} onDragStart={stop}>
-            <button className="act" data-act="open" title="用系统默认浏览器打开" onPointerDown={open} onClick={stop}><Icon name="external" size={15} /></button>
-            <button className={`act ${read ? 'on' : ''}`} data-act="read" title={read ? '标记为未读' : '标记为已读'} onPointerDown={toggleRead} onClick={stop}><Icon name="check" size={15} /></button>
-            <button className={`act ${later ? 'on' : ''}`} data-act="later" title="稍后读" onPointerDown={laterFn} onClick={stop}><Icon name="later" size={15} /></button>
-            <button className={`act ${fav ? 'on' : ''}`} data-act="fav" title="收藏" onPointerDown={favFn} onClick={stop}><Icon name="favorite" size={15} fill={fav ? 'currentColor' : 'none'} /></button>
-            <button className="act danger" title="删除" onPointerDown={del} onClick={stop}><Icon name="trash" size={15} /></button>
+          <div className="card-actions" onClick={stop} onPointerDown={stopDown} onDragStart={stop}>
+            <button className="act" data-act="open" title="用系统默认浏览器打开" onClick={open}><Icon name="external" size={15} /></button>
+            <button className={`act ${read ? 'on' : ''}`} data-act="read" title={read ? '标记为未读' : '标记为已读'} onClick={toggleRead}><Icon name="check" size={15} /></button>
+            <button className={`act ${later ? 'on' : ''}`} data-act="later" title="稍后读" onClick={laterFn}><Icon name="later" size={15} /></button>
+            <button className={`act ${fav ? 'on' : ''}`} data-act="fav" title="标星收藏" onClick={favFn}><Icon name="favorite" size={15} fill={fav ? 'currentColor' : 'none'} /></button>
+            <button className="act danger" title="删除（可撤销）" onClick={del}><Icon name="trash" size={15} /></button>
           </div>
         </div>
       </div>
@@ -127,12 +125,15 @@ function Row({ index, style, data }: ListChildComponentProps<RowData>) {
 }
 
 export function ItemList() {
-  const { items, selectedId, select, view, activeSourceType, markAllRead, clearInbox, showToast,
+  const { items, itemsLoading, selectedId, select, view, setView, counts, activeSourceType, markAllRead, clearInbox, showToast,
     openInBrowser, toggleRead, setStatus, deleteItem, feeds, itemsLoadingMore, itemsDone, loadMoreItems,
     ghSyncing, retryGithubStars, openSettings } = useStore()
-  const viewLabel = { rss: 'RSS', podcast: '播客', video: '视频', later: '稍后读', favorite: '已收藏', archived: '归档', all: '全部条目' }[view]
-  const sourceLabelMap: Record<string, string> = { github: 'GitHub ★', x_bookmark: 'Twitter 书签' }
-  const headerLabel = activeSourceType ? (sourceLabelMap[activeSourceType] || SOURCE_LABEL[activeSourceType] || '来源') : viewLabel
+  const viewLabel = { rss: '未读订阅', podcast: '播客', video: '视频', later: '稍后读', favorite: '标星收藏', archived: '归档', all: '全部订阅' }[view]
+  const sourceLabelMap: Record<string, string> = { github: 'GitHub', x_bookmark: 'X 书签' }
+  const { activeFeed, setActiveFeed } = useStore()
+  const headerLabel = activeSourceType
+    ? (sourceLabelMap[activeSourceType] || SOURCE_LABEL[activeSourceType] || '来源')
+    : activeFeed ? `${viewLabel} · ${activeFeed}` : viewLabel
 
   // 订阅源抓取失败（error_count>0）时，RSS 空状态提示「无法获取数据」并列出真实原因，而非一长串引导文案
   const rssErrFeeds = feeds.filter((f) => f.error_count > 0 && f.type === 'rss')
@@ -201,9 +202,22 @@ export function ItemList() {
   return (
     <section className="feed">
       <div className="feed-header">
-        <span className="title">{headerLabel}</span>
+        <span className="title" title={headerLabel}>{headerLabel}</span>
         <div className="feed-right">
           <span className="feed-actions">
+            {!activeSourceType && (view === 'rss' || view === 'all' || view === 'podcast' || view === 'video') && feeds.some((f) => f.type === 'rss') && (
+              <select
+                className="feed-source-select"
+                aria-label="按订阅源筛选"
+                value={activeFeed ?? ''}
+                onChange={(e) => setActiveFeed(e.target.value || null)}
+              >
+                <option value="">全部订阅源</option>
+                {feeds.filter((f) => f.type === 'rss').map((f) => (
+                  <option key={f.id} value={f.name}>{f.name || f.url}</option>
+                ))}
+              </select>
+            )}
             <div className="view-toggle">
               <button
                 className={listMode === 'card' ? 'active' : ''}
@@ -220,7 +234,7 @@ export function ItemList() {
             </div>
             {activeSourceType === 'github' && (
               <>
-                <button className="mini" title="增量同步 GitHub ★" disabled={ghSyncing} {...pressBtn(() => void retryGithubStars())}>
+                <button className="mini" title="增量同步 GitHub" disabled={ghSyncing} {...pressBtn(() => void retryGithubStars())}>
                   <Icon name="refresh" size={13} className={ghSyncing ? 'spin' : ''} /> {ghSyncing ? '同步中' : '同步'}
                 </button>
                 <button className="mini" title="打开 GitHub Star 配置" {...pressBtn(() => openSettings('github'))}>
@@ -243,8 +257,31 @@ export function ItemList() {
           </span>
         </div>
       </div>
+      {/* 仅当库里存在播客或视频未读时，在未读订阅视图顶部浮现轻量媒体筛选条 */}
+      {!activeSourceType && (view === 'rss' || view === 'podcast' || view === 'video') && ((counts['podcast'] || 0) > 0 || (counts['video'] || 0) > 0) && (
+        <div className="feed-media-bar">
+          <button className={`chip ${view === 'rss' ? 'active' : ''}`} onClick={() => setView('rss')}>全部 ({counts['rss'] || 0})</button>
+          {(counts['podcast'] || 0) > 0 && (
+            <button className={`chip ${view === 'podcast' ? 'active' : ''}`} onClick={() => setView('podcast')}>播客 ({counts['podcast']})</button>
+          )}
+          {(counts['video'] || 0) > 0 && (
+            <button className={`chip ${view === 'video' ? 'active' : ''}`} onClick={() => setView('video')}>视频 ({counts['video']})</button>
+          )}
+        </div>
+      )}
       <div className="feed-list" ref={wrapRef}>
-        {items.length === 0 ? (
+        {itemsLoading && items.length === 0 ? (
+          <div className="skeleton-list" aria-busy="true" aria-label="正在加载条目">
+            {Array.from({ length: 6 }).map((_, i) => (
+              <div key={i} className="skeleton-card">
+                <div className="sk-line sk-meta" />
+                <div className="sk-line sk-title" />
+                <div className="sk-line sk-body" />
+                <div className="sk-line sk-body short" />
+              </div>
+            ))}
+          </div>
+        ) : items.length === 0 ? (
           showFetchError ? (
             <div className="empty">
               <p className="empty-title">无法获取数据</p>

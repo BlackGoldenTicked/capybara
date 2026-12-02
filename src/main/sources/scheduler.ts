@@ -8,6 +8,23 @@ import { extractError } from '../netlog'
 let timer: NodeJS.Timeout | null = null
 let running = false
 
+export interface SyncProgressState {
+  syncing: boolean
+  done: number
+  total: number
+  added: number
+  failed: number
+  lastSyncAt?: string
+}
+
+let syncListener: ((state: SyncProgressState) => void) | null = null
+export function setSyncProgressListener(fn: (state: SyncProgressState) => void) {
+  syncListener = fn
+}
+function emitSync(state: SyncProgressState) {
+  try { syncListener?.(state) } catch { /* ignore */ }
+}
+
 const CONCURRENCY = 4 // 并发抓取源数，避免首跑洪泛（性能优化 #6）
 const RETENTION_MAX = 8000
 
@@ -33,59 +50,86 @@ export function startScheduler(onDone?: () => void) {
 export async function runDue(onDone?: () => void) {
   if (running) return
   running = true
+  let done = 0, added = 0, failed = 0, total = 0
   try {
     const feeds = dueFeeds()
+    total = feeds.length
+    if (total > 0) emitSync({ syncing: true, done: 0, total, added: 0, failed: 0 })
     await pool(feeds, CONCURRENCY, async (feed) => {
       try {
+        let n = 0
         switch (feed.type) {
-          case 'rss': await fetchRssFeed(feed); break
-          case 'tophub': await fetchTopHub(feed); break
-          case 'github': await fetchGithubStars(feed); break
+          case 'rss': n = await fetchRssFeed(feed); break
+          case 'tophub': n = await fetchTopHub(feed); break
+          case 'github': n = await fetchGithubStars(feed); break
         }
+        added += n
       } catch (err) {
+        failed++
         const msg = extractError(err, feed.url)
         console.warn(`[scheduler] ${feed.type} ${feed.name} 失败:`, msg)
-        // 抓取失败计入 error_count 并保留真实原因，供 UI 提示「无法获取数据：<原因>」
         markFeedFetched(feed.id, true, msg)
+      } finally {
+        done++
+        emitSync({ syncing: true, done, total, added, failed })
       }
     })
   } finally {
     running = false
-    // 抓取后顺手做一次数据保留，控制体积（修复 #11）
     try { enforceRetention(RETENTION_MAX) } catch { /* */ }
+    if (total > 0) emitSync({ syncing: false, done, total, added, failed, lastSyncAt: new Date().toISOString() })
     onDone?.()
   }
 }
 
 /** 强制刷新全部已启用订阅源（忽略到期判断），供「全部刷新」按钮使用。 */
-export async function refreshAllFeeds(onDone?: () => void) {
-  if (running) return
+export async function refreshAllFeeds(onDone?: () => void): Promise<{ total: number; added: number; failed: number }> {
+  if (running) return { total: 0, added: 0, failed: 0 }
   running = true
+  let done = 0, added = 0, failed = 0, total = 0
   try {
     const feeds = listFeeds().filter((f) => f.enabled !== 0)
+    const ghCfg = getGithubConfig()
+    const includeGh = Boolean(ghCfg.autoSync && ghCfg.hasToken)
+    total = feeds.length + (includeGh ? 1 : 0)
+    emitSync({ syncing: true, done: 0, total, added: 0, failed: 0 })
+
     await pool(feeds, CONCURRENCY, async (feed) => {
       try {
+        let n = 0
         switch (feed.type) {
-          case 'rss': await fetchRssFeed(feed); break
-          case 'tophub': await fetchTopHub(feed); break
-          case 'github': await fetchGithubStars(feed); break
+          case 'rss': n = await fetchRssFeed(feed); break
+          case 'tophub': n = await fetchTopHub(feed); break
+          case 'github': n = await fetchGithubStars(feed); break
         }
+        added += n
       } catch (err) {
+        failed++
         const msg = extractError(err, feed.url)
         console.warn(`[refreshAllFeeds] ${feed.type} ${feed.name} 失败:`, msg)
         markFeedFetched(feed.id, true, msg)
+      } finally {
+        done++
+        emitSync({ syncing: true, done, total, added, failed })
       }
     })
-    // 「全部刷新」时若已配置 GitHub 访问凭证且开启了自动同步，顺带做一次增量同步（不阻塞 RSS）
-    const ghCfg = getGithubConfig()
-    if (ghCfg.autoSync && ghCfg.hasToken) {
-      try { await syncGithubStars({ mode: 'incremental' }) } catch (err) {
+    if (includeGh) {
+      try {
+        const gr = await syncGithubStars({ mode: 'incremental' })
+        added += gr.added
+      } catch (err) {
+        failed++
         console.warn('[refreshAllFeeds] github 同步失败:', (err as Error).message)
+      } finally {
+        done++
+        emitSync({ syncing: true, done, total, added, failed })
       }
     }
+    return { total, added, failed }
   } finally {
     running = false
     try { enforceRetention(RETENTION_MAX) } catch { /* */ }
+    emitSync({ syncing: false, done, total, added, failed, lastSyncAt: new Date().toISOString() })
     onDone?.()
   }
 }

@@ -4,7 +4,7 @@ import type { Item } from '../env'
 import { Icon } from './icons'
 import { cleanArticleHtml, renderArticleHtml, plainTextFromHtml, buildToc, type TocHeading } from '../lib/reader'
 import { getAllReadingThemes, FOLLOW_UI_ID, getReadingThemeById } from '../lib/reading-themes'
-import { resolveDark } from '../lib/appearance'
+import { resolveDark, READING_FONT_OPTIONS, type ReadingLineHeight, type ReadingWidth } from '../lib/appearance'
 import { TweetEmbed } from './TweetEmbed'
 
 /** 秒数 → "mm:ss" / "h:mm:ss" */
@@ -31,6 +31,17 @@ export function ReaderPane() {
   const [tocOpen, setTocOpen] = useState(false)
 
   const [fetchingReadme, setFetchingReadme] = useState(false)
+  const [aaOpen, setAaOpen] = useState(false)
+  const aaRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    if (!aaOpen) return
+    const onDown = (e: MouseEvent) => {
+      if (aaRef.current && !aaRef.current.contains(e.target as Node)) setAaOpen(false)
+    }
+    window.addEventListener('mousedown', onDown)
+    return () => window.removeEventListener('mousedown', onDown)
+  }, [aaOpen])
 
   // 按需取单条完整数据（含正文），列表不再全量传正文（性能优化 #1）
   useEffect(() => {
@@ -133,8 +144,24 @@ export function ReaderPane() {
     return () => { body.removeEventListener('scroll', onScroll); if (raf) cancelAnimationFrame(raf) }
   }, [toc])
 
+  if (loading && selectedId != null) {
+    return (
+      <section className="reader">
+        <div className="reader-skeleton" aria-busy="true" aria-label="正在加载正文">
+          <div className="sk-line sk-r-title" />
+          <div className="sk-line sk-r-meta" />
+          <div className="sk-line sk-r-p" />
+          <div className="sk-line sk-r-p" />
+          <div className="sk-line sk-r-p short" />
+          <div className="sk-line sk-r-p" />
+          <div className="sk-line sk-r-p short" />
+        </div>
+      </section>
+    )
+  }
+
   if (selectedId == null || !item) {
-    return (<section className="reader"><div className="reader-empty">选择左侧条目开始阅读 · J/K 快速浏览{loading ? ' · 加载中…' : ''}</div></section>)
+    return (<section className="reader"><div className="reader-empty">选择左侧条目开始阅读 · J / K 快速切换 · ⌘K 全局搜索</div></section>)
   }
 
   // X（Twitter）书签：改用官方 Embedded Post 渲染（区别于 RSS 的文章式正文）
@@ -171,6 +198,11 @@ export function ReaderPane() {
   const allThemes = getAllReadingThemes()
   const darkThemes = allThemes.filter((t) => t.mode === 'dark')
   const lightThemes = allThemes.filter((t) => t.mode === 'light')
+  const curFontPx = Math.min(24, Math.max(13, Math.round(appearance.fontScale * 14)))
+  const stepFontPx = (delta: number) => {
+    const next = Math.min(24, Math.max(13, curFontPx + delta))
+    updateAppearance({ fontScale: next / 14 })
+  }
 
   return (
     <section className="reader">
@@ -178,23 +210,92 @@ export function ReaderPane() {
         <button className="rb-toggle" onClick={toggleZenMode} title="专注模式：隐藏侧栏与列表，全屏阅读"><Icon name="maximize" size={14} /> 专注</button>
         <button className={`rb-toggle ${noImg ? 'on' : ''}`} onClick={toggleNoImg} title="隐藏正文中的图片 / 视频，纯文字阅读"><Icon name={noImg ? 'eye' : 'eyeOff'} size={14} /> 无图模式</button>
         <div className="rb-spacer" />
-        <select
-          className="rb-theme-select"
-          value={appearance.readingTheme || FOLLOW_UI_ID}
-          onChange={(e) => updateAppearance({ readingTheme: e.target.value })}
-        >
-          <option value={FOLLOW_UI_ID}>🎨 跟随界面</option>
-          <optgroup label="── 暗色主题 ──">
-            {darkThemes.map((t) => (
-              <option key={t.id} value={t.id}>{t.name}</option>
-            ))}
-          </optgroup>
-          <optgroup label="── 亮色主题 ──">
-            {lightThemes.map((t) => (
-              <option key={t.id} value={t.id}>{t.name}</option>
-            ))}
-          </optgroup>
-        </select>
+
+        {/* Aa 实时阅读排版浮层：阅读字体 / 字号 / 行距 / 栏宽 / 纸感配色 */}
+        <div className="rb-aa-wrap" ref={aaRef}>
+          <button
+            className={`rb-toggle ${aaOpen ? 'on' : ''}`}
+            onClick={() => setAaOpen((v) => !v)}
+            title="阅读排版（字体、字号、行距、栏宽、护眼纸感配色）"
+          >
+            <Icon name="type" size={14} /> Aa
+          </button>
+          {aaOpen && (
+            <div className="rb-aa-popover" onClick={(e) => e.stopPropagation()}>
+              <div className="aa-row">
+                <span className="aa-label">字体</span>
+                <div className="aa-seg">
+                  {READING_FONT_OPTIONS.filter((o) => o.key !== 'custom').map((o) => (
+                    <button
+                      key={o.key}
+                      className={appearance.readingFont === o.key ? 'active' : ''}
+                      onClick={() => updateAppearance({ readingFont: o.key })}
+                    >
+                      {o.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div className="aa-row">
+                <span className="aa-label">字号</span>
+                <div className="aa-stepper">
+                  <button onClick={() => stepFontPx(-1)} disabled={curFontPx <= 13}>A-</button>
+                  <span>{curFontPx}px</span>
+                  <button onClick={() => stepFontPx(1)} disabled={curFontPx >= 24}>A+</button>
+                </div>
+              </div>
+              <div className="aa-row">
+                <span className="aa-label">行距</span>
+                <div className="aa-seg">
+                  {([['compact', '紧凑'], ['normal', '标准'], ['relaxed', '宽松']] as Array<[ReadingLineHeight, string]>).map(([k, lbl]) => (
+                    <button
+                      key={k}
+                      className={appearance.readingLineHeight === k ? 'active' : ''}
+                      onClick={() => updateAppearance({ readingLineHeight: k })}
+                    >
+                      {lbl}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div className="aa-row">
+                <span className="aa-label">栏宽</span>
+                <div className="aa-seg">
+                  {([['narrow', '窄'], ['medium', '适中'], ['wide', '宽']] as Array<[ReadingWidth, string]>).map(([k, lbl]) => (
+                    <button
+                      key={k}
+                      className={appearance.readingWidth === k ? 'active' : ''}
+                      onClick={() => updateAppearance({ readingWidth: k })}
+                    >
+                      {lbl}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div className="aa-row aa-row-col">
+                <span className="aa-label">阅读纸感配色</span>
+                <div className="aa-themes">
+                  <button
+                    className={`aa-theme-chip ${(appearance.readingTheme || FOLLOW_UI_ID) === FOLLOW_UI_ID ? 'active' : ''}`}
+                    onClick={() => updateAppearance({ readingTheme: FOLLOW_UI_ID })}
+                  >
+                    跟随界面
+                  </button>
+                  {[...lightThemes, ...darkThemes].map((t) => (
+                    <button
+                      key={t.id}
+                      className={`aa-theme-chip ${appearance.readingTheme === t.id ? 'active' : ''}`}
+                      onClick={() => updateAppearance({ readingTheme: t.id })}
+                    >
+                      <span className="aa-swatch" style={{ background: t.colors['--rt-bg'], borderColor: t.colors['--rt-link'] }} />
+                      {t.name}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
       </div>
       <div className="reader-body-wrap">
         <div className="reader-body" ref={bodyRef}>
@@ -244,11 +345,11 @@ export function ReaderPane() {
             html
               ? <div className={contentClass} onClick={onContentClick} dangerouslySetInnerHTML={{ __html: html }} />
               : showReadmeLoading
-                ? <div className={`${contentClass} plain`}><p style={{ color: 'var(--text-2)' }}>正在从 GitHub 拉取 README…</p></div>
+                ? <div className={`${contentClass} plain`}><p style={{ color: 'var(--ds-text-secondary)' }}>正在从 GitHub 拉取 README…</p></div>
                 : item.source_type === 'github' && readmeErr
                   ? (
                     <div className={`${contentClass} plain`}>
-                      <p style={{ color: 'var(--text-2)' }}>README 加载失败：{readmeErr}</p>
+                      <p style={{ color: 'var(--ds-text-secondary)' }}>README 加载失败：{readmeErr}</p>
                       <button className="mini" style={{ marginTop: 8 }} onClick={() => setReadmeRetryTick((n) => n + 1)}>重试拉取 README</button>
                       {(item.content_text || item.summary) && <p style={{ marginTop: 14 }}>{plainTextFromHtml(item.content_text || item.summary)}</p>}
                     </div>

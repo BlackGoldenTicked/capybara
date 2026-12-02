@@ -49,22 +49,44 @@ function rssMediaCover(entry: Record<string, unknown>): string {
   )
 }
 
-/** 按源的内容形态（article/podcast/video），把条目归一化为媒体字段 */
+const AUDIO_EXT_RE = /\.(mp3|m4a|aac|ogg|opus|wav|flac)(\?|#|$)/i
+const VIDEO_EXT_RE = /\.(mp4|m4v|webm|mov|m3u8)(\?|#|$)/i
+
+/**
+ * 全自动识别单条内容的媒体形态（不再强迫用户在订阅前人工选择图文/播客/视频）：
+ * - 命中视频直链或可内嵌视频站点（YouTube / Bilibili / Vimeo 等）→ video
+ * - 命中音频附件（audio/* 或音频后缀）或带 itunes:duration → podcast
+ * - 其余 → article
+ */
 function resolveMedia(feed: Feed, entry: NormEntry) {
-  const kind = feed.kind ?? 'article'
-  const encUrl = entry.enclosure?.url ?? ''
-  const encType = entry.enclosure?.type ?? ''
-  if (kind === 'podcast') {
-    return { kind, media_url: encUrl, media_type: 'audio' as const, duration: parseDuration(entry.duration) }
+  const encUrl = (entry.enclosure?.url ?? '').trim()
+  const encType = (entry.enclosure?.type ?? '').trim().toLowerCase()
+  const link = (entry.link ?? '').trim()
+  const duration = parseDuration(entry.duration)
+
+  // 1) 视频直链或视频平台链接
+  if (encUrl && (isVideoMime(encType) || VIDEO_EXT_RE.test(encUrl))) {
+    return { kind: 'video' as const, media_url: encUrl, media_type: 'video' as const, duration }
   }
-  if (kind === 'video') {
-    // 直链视频（enclosure 为 video/*）优先；否则从 link 提取 embed 地址
-    if (isVideoMime(encType)) {
-      return { kind, media_url: encUrl, media_type: 'video' as const, duration: parseDuration(entry.duration) }
-    }
-    return { kind, media_url: extractEmbedUrl(entry.link ?? ''), media_type: 'video' as const, duration: 0 }
+  const embedUrl = extractEmbedUrl(link)
+  if (embedUrl) {
+    return { kind: 'video' as const, media_url: embedUrl, media_type: 'video' as const, duration }
   }
-  return { kind, media_url: '', media_type: '' as const, duration: 0 }
+
+  // 2) 音频附件（播客）
+  if (encUrl && (encType.startsWith('audio/') || AUDIO_EXT_RE.test(encUrl))) {
+    return { kind: 'podcast' as const, media_url: encUrl, media_type: 'audio' as const, duration }
+  }
+
+  // 3) 兼容历史上人工标为 podcast/video 的旧源
+  if (feed.kind === 'podcast' && encUrl) {
+    return { kind: 'podcast' as const, media_url: encUrl, media_type: 'audio' as const, duration }
+  }
+  if (feed.kind === 'video' && encUrl) {
+    return { kind: 'video' as const, media_url: encUrl, media_type: 'video' as const, duration }
+  }
+
+  return { kind: 'article' as const, media_url: '', media_type: '' as const, duration: 0 }
 }
 
 /**

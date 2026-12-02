@@ -25,7 +25,7 @@ import { LLM_PROVIDERS, getLlmConfig, isLlmConfigured, askLlm, askLlmJson } from
 import { parseBookmarkHtml, groupByFolderPath, type ParsedBookmark } from './lib/bookmark-parser'
 import { detectSystemBrowserProfiles, parseChromiumBookmarks } from './lib/browser-bookmarks'
 import { startIngestServer } from './ingest'
-import { startScheduler, refreshFeed, runDue, refreshAllFeeds } from './sources/scheduler'
+import { startScheduler, refreshFeed, runDue, refreshAllFeeds, setSyncProgressListener } from './sources/scheduler'
 import { syncGithubStars, githubHeaders, type GithubSyncMode } from './sources/github'
 import {
   hasGithubToken, setGithubToken, getGithubToken,
@@ -546,7 +546,11 @@ function registerIpc() {
     'feeds:refresh': (async (id: number) => { const n = await refreshFeed(id); notifyRefresh(); return n }) as never,
     // 强制刷新全部已启用订阅源（忽略到期判断），用于「全部刷新」按钮；
     // 后台定时仍走 runDue（仅到期源），二者职责分离（修复 RSS 逻辑：全部刷新=真正全刷）
-    'sources:refreshAll': (async () => { await refreshAllFeeds(); notifyRefresh(); return true }) as never,
+    'sources:refreshAll': (async () => {
+      const r = await refreshAllFeeds()
+      notifyRefresh()
+      return r
+    }) as never,
 
     'items:quickAdd': (async (url: string) => {
       const item = addItem({ source_type: 'manual', source_name: '手动收集', url, title: url })
@@ -777,7 +781,7 @@ function registerIpc() {
         const res = await fetch(`https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/readme`, {
           headers: githubHeaders(token, 'application/vnd.github.raw+json'), signal: AbortSignal.timeout(15000)
         })
-        if (res.status === 404) return { html: '<p style="color:var(--text-2)">该仓库暂无 README 文件</p>' }
+        if (res.status === 404) return { html: '<p style="color:var(--ds-text-secondary)">该仓库暂无 README 文件</p>' }
         if (res.status === 401) return { html: '', error: 'GitHub Token 无效或已过期，请在设置中更新 Token' }
         if (res.status === 403 || res.status === 429) {
           return { html: '', error: token ? 'GitHub API 速率超限，请稍后再试' : 'GitHub 公开 API 速率超限，请在「设置 → GitHub Star」配置 Token' }
@@ -1063,6 +1067,9 @@ app.whenReady().then(() => {
   // Windows 再次应用一次（窗口创建后会重设 Dock tile，兜底恢复用户选择）
   applyLogo(getSetting('logo') ?? DEFAULT_LOGO)
   try { startIngestServer() } catch (e) { console.error('[ingest] failed:', (e as Error).message) }
+  setSyncProgressListener((s) => {
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('sources:syncState', s)
+  })
   try { startScheduler(notifyRefresh) } catch (e) { console.error('[scheduler] failed:', (e as Error).message) }
   app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow() })
 })

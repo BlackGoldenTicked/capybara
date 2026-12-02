@@ -14,9 +14,12 @@ interface State {
   screen: Screen
   view: View
   items: ItemRow[]
+  itemsLoading: boolean
   itemsPage: number
   itemsDone: boolean
   itemsLoadingMore: boolean
+  syncState: { syncing: boolean; done: number; total: number; added: number; failed: number; lastSyncAt?: string }
+  setSyncState: (s: { syncing: boolean; done: number; total: number; added: number; failed: number; lastSyncAt?: string }) => void
   counts: Record<View, number>
   sourceCounts: Record<string, number>
   feeds: Feed[]
@@ -31,6 +34,7 @@ interface State {
   cards: Card[]
   links: BoardLink[]
   toast: string
+  toastAction: { label: string; onClick: () => void } | null
   zenMode: boolean
   ghSyncing: boolean
   ghSyncError: string
@@ -148,13 +152,17 @@ const PAGE_SIZE = 15
 
 const emptyCounts: Record<View, number> = { rss: 0, podcast: 0, video: 0, later: 0, favorite: 0, archived: 0, all: 0 }
 
+let loadSeq = 0
+
 export const useStore = create<State>((set, get) => ({
   screen: 'library',
   view: 'all',
-  items: [], itemsPage: 0, itemsDone: false, itemsLoadingMore: false, counts: emptyCounts, sourceCounts: {}, feeds: [], boards: [],
+  items: [], itemsLoading: true, itemsPage: 0, itemsDone: false, itemsLoadingMore: false, counts: emptyCounts, sourceCounts: {}, feeds: [], boards: [],
+  syncState: { syncing: false, done: 0, total: 0, added: 0, failed: 0 },
+  setSyncState: (syncState) => set({ syncState }),
   quickAddOpen: false,
   cmdkOpen: false,
-  activeBoardId: null, activeSourceType: null, activeFeed: null, cards: [], links: [], toast: '', zenMode: false,
+  activeBoardId: null, activeSourceType: null, activeFeed: null, cards: [], links: [], toast: '', toastAction: null, zenMode: false,
   ghSyncing: false, ghSyncError: '',
 
   bookmarkTree: [], bookmarkLoading: false, activeBookmarkFolderId: null, activeBookmarkLink: null, bookmarkRandomLink: null, aiClassifying: false,
@@ -181,38 +189,44 @@ export const useStore = create<State>((set, get) => ({
     if (screen === 'board') void get().loadBoards()
     if (screen === 'bookmarks') void get().loadBookmarkTree()
   },
-  setView: (view) => { set({ view, selectedId: null, activeSourceType: null, activeFeed: null, screen: 'library' }); void get().load() },
+  setView: (view) => { set({ view, selectedId: null, activeSourceType: null, activeFeed: null, screen: 'library', items: [], itemsLoading: true }); void get().load() },
   setSourceType: (t) => {
     // 按来源过滤时展示该来源全部条目（view=all），不再受 inbox/later 等状态限制
-    set({ activeSourceType: t, view: 'all', selectedId: null, activeFeed: null, screen: 'library' })
+    set({ activeSourceType: t, view: 'all', selectedId: null, activeFeed: null, screen: 'library', items: [], itemsLoading: true })
     void get().load()
   },
-  setSearch: (search) => { set({ search }); void get().load() },
+  setSearch: (search) => { set({ search, itemsLoading: true }); void get().load() },
   setQuickAddOpen: (quickAddOpen) => set({ quickAddOpen }),
   setCmdkOpen: (cmdkOpen) => set({ cmdkOpen }),
   setActiveFeed: (name) => {
     const next = get().activeFeed === name ? null : name
-    set({ activeFeed: next, selectedId: null })
+    set({ activeFeed: next, selectedId: null, items: [], itemsLoading: true })
     void get().load()
   },
   showToast: (msg) => {
-    set({ toast: msg })
-    setTimeout(() => { if (get().toast === msg) set({ toast: '' }) }, 1800)
+    set({ toast: msg, toastAction: null })
+    setTimeout(() => { if (get().toast === msg) set({ toast: '', toastAction: null }) }, 2000)
   },
 
   toggleZenMode: () => set((s) => ({ zenMode: !s.zenMode })),
   exitZenMode: () => set({ zenMode: false }),
 
   load: async () => {
+    const seq = ++loadSeq
     const { view, search, activeSourceType, activeFeed } = get()
+    set({ itemsLoading: true })
     try {
       const [counts, sourceCounts, page0] = await Promise.all([
         window.capybara.invoke('items:counts') as Promise<Record<View, number>>,
         window.capybara.invoke('items:sourceCounts') as Promise<Record<string, number>>,
         window.capybara.invoke('items:listPage', view, search, activeSourceType, activeFeed, 0, PAGE_SIZE) as Promise<ItemRow[]>
       ])
-      set({ items: page0, itemsPage: 0, itemsDone: page0.length < PAGE_SIZE, itemsLoadingMore: false, counts, sourceCounts })
+      // 丢弃过期请求结果，防止快速切换视图时旧数据覆盖新视图
+      if (seq !== loadSeq) return
+      set({ items: page0, itemsLoading: false, itemsPage: 0, itemsDone: page0.length < PAGE_SIZE, itemsLoadingMore: false, counts, sourceCounts })
     } catch (e) {
+      if (seq !== loadSeq) return
+      set({ itemsLoading: false })
       const msg = (e as Error).message || String(e)
       console.error('[load] 失败:', msg, { view, activeSourceType, activeFeed })
       get().showToast('加载失败：' + msg)
@@ -271,10 +285,23 @@ export const useStore = create<State>((set, get) => ({
   },
   quickAdd: async (url) => { await window.capybara.invoke('items:quickAdd', url); set({ quickAddOpen: false }); await get().load() },
   refreshAll: async () => {
-    await window.capybara.invoke('sources:refreshAll')
-    await Promise.all([get().load(), get().loadFeeds()])
-    const bad = get().feeds.find((f) => f.error_count > 0)
-    if (bad) get().showToast('无法获取数据：' + (bad.last_error || '未知错误'))
+    try {
+      const r = await window.capybara.invoke('sources:refreshAll') as { total?: number; added?: number; failed?: number }
+      await Promise.all([get().load(), get().loadFeeds()])
+      const added = r?.added ?? 0
+      const failed = r?.failed ?? 0
+      if (added > 0 && failed > 0) {
+        get().showToast(`刷新完成：新增 ${added} 条（${failed} 个源异常）`)
+      } else if (added > 0) {
+        get().showToast(`刷新完成，新增 ${added} 条内容`)
+      } else if (failed > 0) {
+        get().showToast(`刷新完成，${failed} 个源异常（点击顶栏状态查看）`)
+      } else {
+        get().showToast('全部订阅已是最新')
+      }
+    } catch (e) {
+      get().showToast('刷新失败：' + ((e as Error).message || '未知错误'))
+    }
   },
 
   addFeed: async (type, name, url, scheduleMin, kind) => {
@@ -314,11 +341,46 @@ export const useStore = create<State>((set, get) => ({
     }
   },
   deleteItem: async (id) => {
+    const prevItems = get().items
+    const idx = prevItems.findIndex((i) => i.id === id)
+    if (idx < 0) return
+    const removed = prevItems[idx]
+    const prevSelected = get().selectedId
     playSound('delete')
-    await window.capybara.invoke('items:delete', id)
-    // 乐观移除，随后重载以刷新计数
-    set({ items: get().items.filter((i) => i.id !== id), selectedId: get().selectedId === id ? null : get().selectedId })
-    await get().load()
+
+    // 乐观移除，提供 4.5 秒「撤销」窗口，避免误删不可逆
+    const nextItems = prevItems.filter((i) => i.id !== id)
+    const nextSel = prevSelected === id ? (nextItems[Math.min(idx, nextItems.length - 1)]?.id ?? null) : prevSelected
+    set({ items: nextItems, selectedId: nextSel })
+
+    let undone = false
+    const timer = window.setTimeout(async () => {
+      if (undone) return
+      try {
+        await window.capybara.invoke('items:delete', id)
+        await get().load()
+      } catch { /* ignore */ }
+      if (get().toast === '已删除条目') set({ toast: '', toastAction: null })
+    }, 4500)
+
+    set({
+      toast: '已删除条目',
+      toastAction: {
+        label: '撤销',
+        onClick: () => {
+          undone = true
+          window.clearTimeout(timer)
+          const cur = get().items
+          if (!cur.some((i) => i.id === removed.id)) {
+            const restored = [...cur]
+            restored.splice(Math.min(idx, restored.length), 0, removed)
+            set({ items: restored, selectedId: prevSelected ?? removed.id })
+          }
+          set({ toast: '已撤销删除', toastAction: null })
+          setTimeout(() => { if (get().toast === '已撤销删除') set({ toast: '' }) }, 1500)
+        }
+      }
+    })
   },
   toggleRead: async (id) => {
     const it = get().items.find((i) => i.id === id)
@@ -434,11 +496,11 @@ export const useStore = create<State>((set, get) => ({
       }
       await get().load()
       if (r.added > 0) {
-        get().showToast(`GitHub ★ 已同步，新增 ${r.added} 条`)
+        get().showToast(`GitHub 已同步，新增 ${r.added} 条`)
       } else if (r.updated > 0) {
-        get().showToast(`GitHub ★ 已更新 ${r.updated} 条仓库信息`)
+        get().showToast(`GitHub 已更新 ${r.updated} 条仓库信息`)
       } else {
-        get().showToast('GitHub ★ 已是最新')
+        get().showToast('GitHub 已是最新')
       }
       return r
     } catch (e) {

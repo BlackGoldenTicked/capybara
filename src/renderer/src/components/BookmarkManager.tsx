@@ -209,6 +209,7 @@ export function BookmarkManager() {
 
             <div className="src-actions" style={{ flexWrap: 'wrap' }}>
               <button
+                className="btn-primary"
                 onClick={() => void handleBrowserImport()}
                 disabled={importingBrowser || !activeProfile || activeProfile.bookmarkCount === 0}
               >

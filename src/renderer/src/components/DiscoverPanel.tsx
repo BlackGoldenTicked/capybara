@@ -1,42 +1,36 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useStore } from '../store'
-import type { DiscoverFeed, DiscoverRole, MediaKind } from '../env'
+import type { DiscoverFeed, DiscoverRole } from '../env'
 import { Icon } from './icons'
 
-const PAGE_SIZE = 9
-const KIND_LABEL: Record<MediaKind, string> = { article: '图文', podcast: '播客', video: '视频' }
+const PAGE_SIZE = 18
+const DEFAULT_VISIBLE_TAGS = 12
 
-/** 信源发现：从预置 2242 条 RSS 源库按角色/分类筛选，一键订阅 */
+/** 信源发现：从预置 2200+ RSS 源库按角色/标签/语言/关键词实时筛选，点击即一键订阅 */
 export function DiscoverPanel() {
   const { addFeed, showToast } = useStore()
 
-  // 字典
   const [roles, setRoles] = useState<DiscoverRole[]>([])
   const [tags, setTags] = useState<string[]>([])
+  const [showAllTags, setShowAllTags] = useState(false)
 
   // 筛选条件
-  const [roleId, setRoleId] = useState(0) // 0 = 全部角色
+  const [roleId, setRoleId] = useState(0)
   const [selTags, setSelTags] = useState<string[]>([])
   const [lang, setLang] = useState<'all' | 'zh' | 'en'>('all')
   const [keyword, setKeyword] = useState('')
+  const [debouncedKw, setDebouncedKw] = useState('')
 
-  // 结果
+  // 结果与分页
   const [rows, setRows] = useState<DiscoverFeed[]>([])
   const [total, setTotal] = useState(0)
   const [page, setPage] = useState(0)
   const [pageInput, setPageInput] = useState('1')
-  const [thumbPct, setThumbPct] = useState(0)
   const [loaded, setLoaded] = useState(false)
-
-  // 添加交互：picking = 正在选分类的源 id
-  const [picking, setPicking] = useState<number | null>(null)
-  const [pickKind, setPickKind] = useState<MediaKind>('article')
-  const [adding, setAdding] = useState(false)
+  const [addingIds, setAddingIds] = useState<Set<number>>(new Set())
 
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE))
-  const tickCount = totalPages <= 20 ? totalPages : 20
-  const dragRatio = Math.max(0, Math.min(1, thumbPct / 100))
-  const currentTick = Math.min(tickCount - 1, Math.max(0, Math.round(dragRatio * (tickCount - 1))))
+  const hasFilters = roleId !== 0 || selTags.length > 0 || lang !== 'all' || keyword.trim() !== ''
 
   const roleGroups = useMemo(() => {
     const m = new Map<string, DiscoverRole[]>()
@@ -53,13 +47,21 @@ export function DiscoverPanel() {
     void (window.capybara.invoke('discover:tags') as Promise<string[]>).then(setTags)
   }, [])
 
-  const query = async (p: number) => {
+  // 关键词 250ms 防抖实时搜索，无需手动按回车
+  const timerRef = useRef<number>(0)
+  useEffect(() => {
+    window.clearTimeout(timerRef.current)
+    timerRef.current = window.setTimeout(() => setDebouncedKw(keyword.trim()), 250)
+    return () => window.clearTimeout(timerRef.current)
+  }, [keyword])
+
+  const query = useCallback(async (p: number) => {
     try {
       const r = await window.capybara.invoke('discover:feeds', {
         roleIds: roleId ? [roleId] : [],
         tags: selTags,
         languages: lang === 'all' ? [] : [lang],
-        keyword: keyword.trim() || undefined,
+        keyword: debouncedKw || undefined,
         page: p,
         pageSize: PAGE_SIZE
       }) as { rows: DiscoverFeed[]; total: number }
@@ -67,191 +69,172 @@ export function DiscoverPanel() {
       setTotal(r.total)
       setPage(p)
       setPageInput(String(p + 1))
-      const tp = r.total > 0 ? Math.min(100, (p / Math.max(1, Math.ceil(r.total / PAGE_SIZE) - 1)) * 100) : 0
-      setThumbPct(tp)
       setLoaded(true)
     } catch (e) {
       showToast('筛选失败：' + (e as Error).message)
     }
+  }, [roleId, selTags, lang, debouncedKw, showToast])
+
+  useEffect(() => { void query(0) }, [query])
+
+  const toggleTag = (t: string) => {
+    setSelTags((prev) => (prev.includes(t) ? prev.filter((x) => x !== t) : [...prev, t]))
   }
 
-  // 筛选条件变化即自动查询（关键词除外，回车/按钮触发）
-  useEffect(() => { void query(0) }, [roleId, selTags, lang])
-
-  const toggle = (arr: string[], v: string, set: (x: string[]) => void) => {
-    set(arr.includes(v) ? arr.filter((x) => x !== v) : [...arr, v])
+  const resetFilters = () => {
+    setRoleId(0)
+    setSelTags([])
+    setLang('all')
+    setKeyword('')
+    setDebouncedKw('')
   }
 
-  const doAdd = async (feed: DiscoverFeed) => {
-    setAdding(true)
+  /** 一键直接订阅，不再弹窗强迫人工选择图文/播客/视频 */
+  const quickSubscribe = async (feed: DiscoverFeed) => {
+    if (addingIds.has(feed.id)) return
+    setAddingIds((prev) => new Set(prev).add(feed.id))
     try {
-      await addFeed('rss', feed.title, feed.xml_url, 120, pickKind)
-      showToast(`已添加「${feed.title}」为${KIND_LABEL[pickKind]}`)
-      setPicking(null)
+      await addFeed('rss', feed.title, feed.xml_url, 120, 'article')
+      showToast(`已订阅「${feed.title}」`)
       setRows((prev) => prev.map((x) => (x.id === feed.id ? { ...x, subscribed: 1 } : x)))
     } catch (e) {
-      showToast('添加失败：' + (e as Error).message)
+      showToast('订阅失败：' + (e as Error).message)
     } finally {
-      setAdding(false)
+      setAddingIds((prev) => {
+        const next = new Set(prev)
+        next.delete(feed.id)
+        return next
+      })
     }
   }
 
-  /** 页码跳转：clamp 到 [1, totalPages]，有效才查询 */
-  const gotoPage = () => {
-    const n = parseInt(pageInput, 10)
-    if (isNaN(n)) { setPageInput(String(page + 1)); return }
-    const target = Math.max(1, Math.min(totalPages, n)) - 1
-    if (target !== page) void query(target)
+  const gotoPage = (targetPage?: number) => {
+    const raw = targetPage !== undefined ? targetPage : (parseInt(pageInput, 10) - 1)
+    if (Number.isNaN(raw)) { setPageInput(String(page + 1)); return }
+    const clamped = Math.max(0, Math.min(totalPages - 1, raw))
+    if (clamped !== page) void query(clamped)
     else setPageInput(String(page + 1))
   }
 
-  /** 圆点分页：拖动/点击跳转，位置 rAF 节流，拖动中不查列表，松手才查询 */
-  const trackRef = useRef<HTMLDivElement>(null)
-  const rafRef = useRef<number | null>(null)
-  const pendingPct = useRef(0)
-  const scheduleThumb = (pct: number) => {
-    pendingPct.current = pct
-    if (rafRef.current != null) return
-    rafRef.current = requestAnimationFrame(() => {
-      rafRef.current = null
-      const p = pendingPct.current
-      setThumbPct(p)
-      setPageInput(String(Math.round((p / 100) * (totalPages - 1)) + 1))
-    })
-  }
-  const seekToClientX = (clientX: number, final: boolean) => {
-    const rect = trackRef.current?.getBoundingClientRect()
-    if (!rect || rect.width === 0) return
-    const PAD = 6
-    const usable = rect.width - PAD * 2
-    const ratio = usable > 0 ? Math.max(0, Math.min(1, (clientX - rect.left - PAD) / usable)) : 0
-    scheduleThumb(ratio * 100)
-    if (final) {
-      const target = Math.round(ratio * (totalPages - 1))
-      if (target !== page) void query(target)
-    }
-  }
-  const onTrackPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    e.preventDefault()
-    ;(e.currentTarget as HTMLElement).setPointerCapture(e.pointerId)
-    seekToClientX(e.clientX, false)
-    const onMove = (em: PointerEvent) => seekToClientX(em.clientX, false)
-    const onUp = (eu: PointerEvent) => {
-      seekToClientX(eu.clientX, true)
-      window.removeEventListener('pointermove', onMove)
-      window.removeEventListener('pointerup', onUp)
-    }
-    window.addEventListener('pointermove', onMove)
-    window.addEventListener('pointerup', onUp)
-  }
-
-  const tickCls = (i: number) => (i === currentTick ? 'pager-tick current' : 'pager-tick')
+  const visibleTags = showAllTags ? tags : tags.slice(0, DEFAULT_VISIBLE_TAGS)
 
   return (
     <div className="set-card">
-      <p className="src-label">信源发现（{loaded ? total : '…'} 个候选源）</p>
-
-      <div className="src-grid-2">
-        <div className="src-field">
-          <label htmlFor="discover-role">按用户角色筛选</label>
-          <select id="discover-role" value={roleId} onChange={(e) => setRoleId(Number(e.target.value))}>
-            <option value={0}>全部角色</option>
-            {roleGroups.map(([domain, list]) => (
-              <optgroup key={domain} label={domain}>
-                {list.map((r) => (
-                  <option key={r.id} value={r.id}>{r.name}</option>
-                ))}
-              </optgroup>
-            ))}
-          </select>
-        </div>
-        <div className="src-field">
-          <label htmlFor="discover-keyword">搜索</label>
-          <div className="disc-search">
-            <input
-              id="discover-keyword"
-              placeholder="标题 / 网址 / 描述关键词"
-              value={keyword}
-              onChange={(e) => setKeyword(e.target.value)}
-              onKeyDown={(e) => { if (e.key === 'Enter') void query(0) }}
-            />
-            <button onClick={() => void query(0)}><Icon name="search" size={13} /> 搜索</button>
-          </div>
-        </div>
+      <div className="src-head-row" style={{ marginBottom: 10 }}>
+        <p className="src-label">发现精选源（{loaded ? total : '…'} 个匹配）</p>
+        {hasFilters && (
+          <button type="button" className="mini-btn" onClick={resetFilters}>
+            <Icon name="refresh" size={12} /> 重置筛选
+          </button>
+        )}
       </div>
 
-      <div className="src-field">
-        <label>分类标签</label>
-        <div className="disc-chips">
-          {tags.map((t) => (
-            <button key={t} type="button" className={`chip ${selTags.includes(t) ? 'active' : ''}`} onClick={() => toggle(selTags, t, setSelTags)}>{t}</button>
+      {/* 紧凑单行主筛选栏：实时搜索 + 角色 + 语言 */}
+      <div className="disc-toolbar">
+        <div className="disc-search-box">
+          <Icon name="search" size={13} />
+          <input
+            placeholder="实时搜索标题 / 网址 / 描述…"
+            value={keyword}
+            onChange={(e) => setKeyword(e.target.value)}
+          />
+          {keyword && (
+            <button type="button" className="disc-clear-kw" onClick={() => setKeyword('')} title="清空搜索">×</button>
+          )}
+        </div>
+
+        <select className="disc-role-select" value={roleId} onChange={(e) => setRoleId(Number(e.target.value))} aria-label="按角色筛选">
+          <option value={0}>全部角色</option>
+          {roleGroups.map(([domain, list]) => (
+            <optgroup key={domain} label={domain}>
+              {list.map((r) => (
+                <option key={r.id} value={r.id}>{r.name}</option>
+              ))}
+            </optgroup>
           ))}
-        </div>
-      </div>
+        </select>
 
-      <div className="src-field">
-        <label>语言</label>
-        <div className="disc-chips">
+        <div className="seg disc-lang-seg">
           {([['all', '全部'], ['zh', '中文'], ['en', '英文']] as const).map(([v, l]) => (
-            <button key={v} type="button" className={`chip ${lang === v ? 'active' : ''}`} onClick={() => setLang(v)}>{l}</button>
+            <button key={v} type="button" className={`seg-btn ${lang === v ? 'active' : ''}`} onClick={() => setLang(v)}>{l}</button>
           ))}
         </div>
       </div>
 
+      {/* 折叠式分类标签栏，不挤压下方候选源卡片 */}
+      {tags.length > 0 && (
+        <div className="disc-chips" style={{ marginTop: 10, marginBottom: 12 }}>
+          {visibleTags.map((t) => (
+            <button key={t} type="button" className={`chip ${selTags.includes(t) ? 'active' : ''}`} onClick={() => toggleTag(t)}>{t}</button>
+          ))}
+          {tags.length > DEFAULT_VISIBLE_TAGS && (
+            <button type="button" className="chip disc-more-tags" onClick={() => setShowAllTags((v) => !v)}>
+              {showAllTags ? '收起标签' : `+${tags.length - DEFAULT_VISIBLE_TAGS} 更多`}
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* 候选源网格（一键直订） */}
       <div className="disc-grid">
         {!loaded && <p className="src-hint">加载中…</p>}
-        {loaded && rows.length === 0 && <p className="src-hint">无匹配结果，试试放宽筛选条件。</p>}
-        {rows.map((f) => (
-          <div key={f.id} className={`disc-card ${f.subscribed ? 'added' : ''}`}>
-            <div className="feed-info">
-              <span className="feed-title">{f.title}</span>
-              <span className="feed-url">{f.xml_url}</span>
+        {loaded && rows.length === 0 && <p className="src-hint">无匹配结果，试试放宽筛选条件或点击右上角「重置筛选」。</p>}
+        {rows.map((f) => {
+          const isAdding = addingIds.has(f.id)
+          const host = (() => { try { return new URL(f.xml_url).hostname.replace(/^www\./, '') } catch { return f.xml_url } })()
+          return (
+            <div key={f.id} className={`disc-card ${f.subscribed ? 'added' : ''}`}>
+              <div className="disc-card-head">
+                <div className="feed-info">
+                  <span className="feed-title" title={f.title}>{f.title}</span>
+                  <span className="feed-url" title={f.xml_url}>{host}</span>
+                </div>
+                {f.subscribed ? (
+                  <span className="feed-mark subscribed">✓ 已订阅</span>
+                ) : (
+                  <button
+                    type="button"
+                    className="disc-sub-btn"
+                    disabled={isAdding}
+                    onClick={() => void quickSubscribe(f)}
+                  >
+                    <Icon name={isAdding ? 'refresh' : 'plus'} size={12} className={isAdding ? 'spin' : ''} />
+                    <span>{isAdding ? '添加中' : '订阅'}</span>
+                  </button>
+                )}
+              </div>
               <span className="fr-tags">
-                <span className="badge">{f.source_type} · {f.tier}</span>
-                {f.tags.slice(0, 4).map((t) => <span key={t} className="badge">{t}</span>)}
+                <span className="badge tier">{f.source_type} · {f.tier}</span>
+                {f.tags.slice(0, 3).map((t) => <span key={t} className="badge">{t}</span>)}
               </span>
             </div>
-            {f.subscribed ? (
-              <span className="feed-mark">已订阅</span>
-            ) : picking === f.id ? (
-              <div className="discover-pick" onClick={(e) => e.stopPropagation()}>
-                <div className="seg seg-3way">
-                  {(['article', 'podcast', 'video'] as MediaKind[]).map((k) => (
-                    <button key={k} type="button" className={`seg-btn ${pickKind === k ? 'active' : ''}`} onClick={() => setPickKind(k)}>{KIND_LABEL[k]}</button>
-                  ))}
-                </div>
-                <button className="discover-confirm" onClick={() => void doAdd(f)} disabled={adding}>{adding ? '添加中…' : '确认'}</button>
-                <button className="discover-cancel" onClick={() => setPicking(null)}>取消</button>
-              </div>
-            ) : (
-              <button type="button" className="chip add-one" onClick={() => { setPicking(f.id); setPickKind('article') }}>
-                <Icon name="plus" size={13} /> 添加
-              </button>
-            )}
-          </div>
-        ))}
+          )
+        })}
       </div>
 
+      {/* 清晰直观的分页器：上一页 / 第 X / Y 页 / 下一页 */}
       {totalPages > 1 && (
-        <div className="feed-pager">
-          <div className="pager-track" ref={trackRef} onPointerDown={onTrackPointerDown}>
-            <div className="pager-ticks" aria-hidden="true">
-              {Array.from({ length: tickCount }).map((_, i) => (
-                <span key={i} className={tickCls(i)} />
-              ))}
-            </div>
-          </div>
-          <input
-            className="pager-jump"
-            type="number"
-            min={1}
-            max={totalPages}
-            value={pageInput}
-            onChange={(e) => setPageInput(e.target.value)}
-            onKeyDown={(e) => { if (e.key === 'Enter') gotoPage() }}
-            onBlur={gotoPage}
-            title={`精确跳转：1 - ${totalPages}`}
-          />
+        <div className="disc-pager">
+          <button type="button" disabled={page <= 0} onClick={() => gotoPage(page - 1)}>
+            上一页
+          </button>
+          <span className="disc-pager-info">
+            第
+            <input
+              className="pager-jump"
+              type="number"
+              min={1}
+              max={totalPages}
+              value={pageInput}
+              onChange={(e) => setPageInput(e.target.value)}
+              onKeyDown={(e) => { if (e.key === 'Enter') gotoPage() }}
+              onBlur={() => gotoPage()}
+            />
+            / {totalPages} 页
+          </span>
+          <button type="button" disabled={page >= totalPages - 1} onClick={() => gotoPage(page + 1)}>
+            下一页
+          </button>
         </div>
       )}
     </div>

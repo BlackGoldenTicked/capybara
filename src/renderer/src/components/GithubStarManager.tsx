@@ -47,7 +47,7 @@ export function GithubStarManager() {
     setAutoSync(next)
     const cfg = await window.capybara.invoke('github:saveConfig', { autoSync: next }) as GithubConfig
     setConfig(cfg)
-    showToast(next ? '已开启启动自动同步 GitHub ★' : '已关闭启动自动同步 GitHub ★')
+    showToast(next ? '已开启启动自动同步 GitHub' : '已关闭启动自动同步 GitHub')
   }
 
   const runSync = async (mode: 'incremental' | 'full') => {
@@ -138,8 +138,8 @@ export function GithubStarManager() {
     await load()
     await reloadConfig()
     setGhErr('')
-    setGhMsg(`已清空本地 ${r.removed} 条 GitHub ★ 数据`)
-    showToast(`已清空 ${r.removed} 条 GitHub ★`)
+    setGhMsg(`已清空本地 ${r.removed} 条 GitHub 数据`)
+    showToast(`已清空 ${r.removed} 条 GitHub 数据`)
   }
 
   const hasToken = Boolean(config?.hasToken)
@@ -163,28 +163,27 @@ export function GithubStarManager() {
           创建（Fine-grained Token 默认公开只读或 Classic Token 勾选只读即可）。保存前会自动校验有效性并通过系统钥匙串加密存储。
         </p>
 
-        <div className="src-field">
-          <label htmlFor="github-token">访问凭证</label>
+        <div className="rss-quick-bar">
           <input
             id="github-token"
             type="password"
-            placeholder={hasToken ? '已加密保存（输入新 Token 替换，留空点击清除）' : 'ghp_... 或 github_pat_...'}
+            placeholder={hasToken ? '已加密保存（输入新 Token 替换，留空点击清除）' : '粘贴 ghp_... 或 github_pat_...'}
             value={tokenInput}
             onChange={(e) => setTokenInput(e.target.value)}
+            onKeyDown={(e) => { if (e.key === 'Enter' && tokenInput.trim()) void saveToken() }}
           />
-        </div>
-        <div className="src-field src-actions-field">
-          <div aria-hidden="true" />
-          <div className="src-actions" style={{ flexWrap: 'wrap' }}>
-            <button onClick={() => void saveToken()} disabled={savingToken || (!hasToken && !tokenInput.trim())}>
-              {savingToken ? '校验中…' : (tokenInput.trim() ? '校验并保存凭证' : (hasToken ? '清除凭证' : '校验并保存凭证'))}
+          <button
+            className={tokenInput.trim() || !hasToken ? 'btn-primary' : ''}
+            onClick={() => void saveToken()}
+            disabled={savingToken || (!hasToken && !tokenInput.trim())}
+          >
+            {savingToken ? '校验中…' : (tokenInput.trim() ? '校验并保存凭证' : (hasToken ? '清除凭证' : '校验并保存凭证'))}
+          </button>
+          {hasToken && (
+            <button onClick={() => void checkTokenQuota()} disabled={verifying}>
+              {verifying ? '检测中…' : '检测凭证与额度'}
             </button>
-            {hasToken && (
-              <button onClick={() => void checkTokenQuota()} disabled={verifying}>
-                {verifying ? '检测中…' : '检测凭证与额度'}
-              </button>
-            )}
-          </div>
+          )}
         </div>
       </div>
 
@@ -200,7 +199,7 @@ export function GithubStarManager() {
           按 Star 时间倒序拉取仓库元数据与 README。增量同步仅拉取最新新增的 Star（已缓存的 README 不会被覆盖）；首次拉取或中途中断时会自动补齐全部历史 Star。
         </p>
 
-        <label className="switch-row" style={{ marginTop: 6, marginBottom: 10 }}>
+        <label className="switch-row">
           <span>启动应用与「全部刷新」时自动增量同步</span>
           <button
             className={`switch ${autoSync ? 'on' : ''}`}
@@ -212,31 +211,28 @@ export function GithubStarManager() {
           </button>
         </label>
 
-        <div className="src-field src-actions-field">
-          <div aria-hidden="true" />
-          <div className="src-actions" style={{ flexWrap: 'wrap' }}>
-            <button onClick={() => void runSync('incremental')} disabled={ghSyncing || !hasToken}>
-              <Icon name={ghSyncing ? 'refresh' : 'github'} size={14} className={ghSyncing ? 'spin' : ''} />
-              {' '}{ghSyncing ? '同步中…' : '增量同步'}
-            </button>
-            <button onClick={() => void runSync('full')} disabled={ghSyncing || !hasToken} title="从第 1 页重新扫描全部 Star，刷新仓库 star 数/描述并补全漏拉项">
-              全量重新同步
-            </button>
-            {localCount > 0 && (
-              confirmClear ? (
-                <>
-                  <button onClick={() => void clearStars()} disabled={ghSyncing} style={{ color: 'var(--color-text-warning, #d9534f)' }}>
-                    确认清空 ({localCount})
-                  </button>
-                  <button onClick={() => setConfirmClear(false)}>取消</button>
-                </>
-              ) : (
-                <button onClick={() => setConfirmClear(true)} disabled={ghSyncing} title="清空本地已同步的 GitHub ★（切换账号或重建数据时可用）">
-                  清空本地数据
+        <div className="src-actions" style={{ flexWrap: 'wrap' }}>
+          <button className="btn-primary" onClick={() => void runSync('incremental')} disabled={ghSyncing || !hasToken}>
+            <Icon name={ghSyncing ? 'refresh' : 'github'} size={14} className={ghSyncing ? 'spin' : ''} />
+            {' '}{ghSyncing ? '同步中…' : '增量同步'}
+          </button>
+          <button onClick={() => void runSync('full')} disabled={ghSyncing || !hasToken} title="从第 1 页重新扫描全部 Star，刷新仓库 star 数/描述并补全漏拉项">
+            全量重新同步
+          </button>
+          {localCount > 0 && (
+            confirmClear ? (
+              <>
+                <button onClick={() => void clearStars()} disabled={ghSyncing} style={{ color: 'var(--ds-danger)' }}>
+                  确认清空 ({localCount})
                 </button>
-              )
-            )}
-          </div>
+                <button onClick={() => setConfirmClear(false)}>取消</button>
+              </>
+            ) : (
+              <button onClick={() => setConfirmClear(true)} disabled={ghSyncing} title="清空本地已同步的 GitHub 数据（切换账号或重建数据时可用）">
+                清空本地数据
+              </button>
+            )
+          )}
         </div>
 
         {!hasToken && !ghErr && (
