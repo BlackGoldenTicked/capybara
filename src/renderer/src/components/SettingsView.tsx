@@ -202,8 +202,8 @@ function AppearanceTab() {
 
   const currentStyle =
     appearance.colorTheme === 'none'
-      ? { label: '松石纸白（默认）', preview: 'linear-gradient(135deg,#2d4739,#faf9f5)' }
-      : COLOR_THEMES.find((s) => s.key === appearance.colorTheme) ?? { label: '松石纸白（默认）', preview: 'linear-gradient(135deg,#2d4739,#faf9f5)' }
+      ? { label: '极简石墨（默认）', preview: 'linear-gradient(135deg,#24292f,#faf9f5)' }
+      : COLOR_THEMES.find((s) => s.key === appearance.colorTheme) ?? { label: '极简石墨（默认）', preview: 'linear-gradient(135deg,#24292f,#faf9f5)' }
 
   return (
     <div className="set-scroll">
@@ -218,12 +218,12 @@ function AppearanceTab() {
             <button key={o.key} className={`seg-btn ${appearance.theme === o.key ? 'active' : ''}`} onClick={() => setTheme(o.key)}>{o.label}</button>
           ))}
         </div>
-        <p className="src-hint">精选 6 套高对比度界面配色（默认「松石纸白」兼顾纸张质感与护眼对比度），浅色/深色模式自动双态适配。</p>
+        <p className="src-hint">全部采用纯净中性灰白 / 炭黑底色，仅在按钮与选中态以强调色克制点缀，绝不整屏染色。</p>
         <div className="style-grid" ref={styleGridRef}>
           <button className={`style-opt ${appearance.colorTheme === 'none' ? 'active' : ''}`}
             onClick={(e) => { setColorTheme('none'); e.currentTarget.focus() }}>
-            <span className="style-preview" style={{ background: 'linear-gradient(135deg,#2d4739,#faf9f5)' }} />
-            <span className="style-name">松石纸白</span>
+            <span className="style-preview" style={{ background: 'linear-gradient(135deg,#24292f,#faf9f5)' }} />
+            <span className="style-name">极简石墨</span>
           </button>
           {COLOR_THEMES.map((s) => (
             <button key={s.key} className={`style-opt ${appearance.colorTheme === s.key ? 'active' : ''}`}

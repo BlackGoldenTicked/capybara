@@ -2824,3 +2824,519 @@ input[type="range"]:not(.fs-slider)::-moz-range-thumb { width: 14px; height: 14p
   color: var(--ds-text-primary);
   font-weight: 500;
 }
+
+/* ============================================================
+   第三栏正文阅读器大重构：杂志级排版 + 配色全域一体 + 知识花园插件
+   ============================================================ */
+
+/* 顶部工具栏 + 2px 实时阅读进度条 */
+.reader-bar {
+  position: relative;
+  gap: 6px;
+  padding: 7px 14px;
+  background: var(--ds-surface-100);
+  border-bottom: 0.5px solid var(--ds-divider);
+}
+.rb-sep {
+  width: 1px;
+  height: 14px;
+  background: var(--ds-divider);
+  margin: 0 2px;
+  flex-shrink: 0;
+}
+.rb-toggle {
+  height: 27px;
+  padding: 0 9px;
+  border-radius: 7px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ds-text-secondary);
+  transition: background var(--ds-motion-swift), color var(--ds-motion-swift), border-color var(--ds-motion-swift);
+}
+.rb-toggle:hover {
+  background: var(--ds-on-surface);
+  color: var(--ds-text-primary);
+}
+.rb-toggle.on {
+  background: var(--color-background-info);
+  color: var(--ds-brand-primary);
+}
+.rb-mindmap-btn {
+  color: var(--ds-brand-primary);
+  background: color-mix(in srgb, var(--ds-brand-primary) 8%, transparent);
+}
+.rb-mindmap-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--ds-brand-primary) 16%, transparent);
+  color: var(--ds-brand-primary);
+}
+.reader-progress {
+  position: absolute;
+  left: 0; right: 0; bottom: -1px;
+  height: 2px;
+  background: transparent;
+  pointer-events: none;
+  z-index: 15;
+}
+.reader-progress-fill {
+  height: 100%;
+  background: var(--ds-brand-primary);
+  transition: width 120ms linear;
+}
+
+/* 存入白板下拉浮层 */
+.rb-pop-wrap { position: relative; }
+.rb-board-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 65;
+  width: 224px;
+  padding: 6px;
+  border-radius: 11px;
+  background: var(--ds-popover);
+  border: 0.5px solid var(--ds-divider);
+  box-shadow: var(--ds-menu-shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.rb-menu-title {
+  padding: 4px 8px 6px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ds-text-tertiary);
+}
+.rb-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  padding: 7px 8px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--ds-text-primary);
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+.rb-menu-item span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rb-menu-item:hover { background: var(--ds-on-surface); }
+.rb-menu-item.accent { color: var(--ds-brand-primary); font-weight: 550; }
+.rb-menu-sep { height: 0.5px; background: var(--ds-divider); margin: 4px 2px; }
+
+/* 空状态精致化 */
+.reader-empty-inner {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  color: var(--ds-text-tertiary);
+  text-align: center;
+  padding: 24px;
+}
+.re-title { margin: 4px 0 0; font-size: 14px; font-weight: 550; color: var(--ds-text-secondary); }
+.re-sub { margin: 0; font-size: 12px; color: var(--ds-text-tertiary); }
+
+/* 阅读主体容器与杂志级文章头（Hero Header） */
+.reader-body {
+  padding: 34px clamp(44px, 6vw, 120px) 76px;
+}
+.reader-hero {
+  max-width: var(--reader-max-width, 720px);
+  margin: 0 auto 28px;
+  padding-bottom: 22px;
+  border-bottom: 0.5px solid var(--ds-divider);
+}
+.reader-meta-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 14px;
+  font-size: 12.5px;
+  color: var(--ds-text-tertiary);
+  font-variant-numeric: tabular-nums;
+}
+.rm-source {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: var(--ds-on-surface);
+  color: var(--ds-text-secondary);
+  font-weight: 550;
+  font-size: 12px;
+}
+.rm-dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; }
+.rm-item { color: var(--ds-text-tertiary); }
+
+.reader-title {
+  margin: 0;
+  font-size: clamp(23px, 2.3vw, 30px);
+  font-weight: 700;
+  line-height: 1.32;
+  letter-spacing: -0.022em;
+  color: var(--ds-text-primary);
+  font-family: var(--font-reading, var(--font-sans));
+  transition: color var(--ds-motion-swift);
+}
+.reader-title-link:hover .reader-title {
+  color: var(--ds-brand-primary);
+}
+.reader-cover {
+  margin: 20px 0 0;
+  border-radius: 12px;
+  overflow: hidden;
+  border: 0.5px solid var(--ds-divider);
+  background: var(--ds-surface-200);
+}
+.reader-cover img {
+  display: block;
+  width: 100%;
+  max-height: 420px;
+  object-fit: cover;
+  cursor: zoom-in;
+  transition: transform 280ms var(--ds-ease-soft);
+}
+.reader-cover img:hover { transform: scale(1.01); }
+
+/* 杂志级正文排版细节 */
+.reader-content {
+  max-width: var(--reader-max-width, 720px);
+  font-size: calc(15.5px * var(--font-scale));
+  line-height: var(--reader-line-height, 1.78);
+  letter-spacing: 0.006em;
+  color: var(--ds-text-primary);
+}
+.reader-content h1, .reader-content h2, .reader-content h3, .reader-content h4 {
+  letter-spacing: -0.015em;
+  margin: 1.75em 0 0.65em;
+  font-weight: 680;
+}
+.reader-content h2 {
+  font-size: 1.38em;
+  padding-bottom: 0.35em;
+  border-bottom: 0.5px solid var(--ds-divider);
+}
+.reader-content h3 { font-size: 1.16em; }
+.reader-content p { margin: 0 0 1.2em; }
+.reader-content a {
+  color: var(--ds-brand-primary);
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 3px;
+  text-decoration-color: color-mix(in srgb, currentColor 38%, transparent);
+  transition: text-decoration-color var(--ds-motion-swift), opacity var(--ds-motion-swift);
+}
+.reader-content a:hover { text-decoration-color: currentColor; }
+.reader-content blockquote {
+  border-left: 3px solid var(--ds-brand-primary);
+  padding: 10px 16px;
+  margin: 1.35em 0;
+  border-radius: 0 10px 10px 0;
+  background: var(--ds-surface-200);
+  color: var(--ds-text-secondary);
+}
+.reader-content blockquote p:last-child { margin-bottom: 0; }
+.reader-content pre {
+  padding: 16px 18px;
+  border-radius: 10px;
+  border: 0.5px solid var(--ds-divider);
+  background: var(--ds-surface-200);
+  margin: 1.35em 0;
+  font-size: 0.88em;
+  line-height: 1.65;
+}
+.reader-content code {
+  padding: 2px 6px;
+  border-radius: 5px;
+  font-size: 0.88em;
+  background: var(--ds-on-surface);
+}
+.reader-content img {
+  border-radius: 10px;
+  border: 0.5px solid var(--ds-divider);
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.04);
+  margin: 1.4em auto;
+}
+.reader-content table {
+  border-radius: 10px;
+  overflow: hidden;
+  border: 0.5px solid var(--ds-divider);
+  margin: 1.4em 0;
+}
+.reader-content th {
+  background: var(--ds-surface-200);
+  padding: 8px 12px;
+  font-weight: 600;
+}
+.reader-content td { padding: 8px 12px; }
+.reader-content tr:nth-child(even) td { background: color-mix(in srgb, var(--ds-on-surface) 45%, transparent); }
+
+/* 代码块右上角一键复制按钮 */
+.code-copy-btn {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 6px;
+  border: 0.5px solid var(--ds-divider);
+  background: var(--ds-surface-100);
+  color: var(--ds-text-secondary);
+  font-family: var(--font-sans);
+  font-size: 11px;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity var(--ds-motion-swift), background var(--ds-motion-swift), color var(--ds-motion-swift);
+}
+.reader-content pre:hover .code-copy-btn,
+.code-copy-btn.copied {
+  opacity: 1;
+}
+.code-copy-btn:hover { color: var(--ds-text-primary); }
+.code-copy-btn.copied {
+  color: var(--ds-success);
+  border-color: color-mix(in srgb, var(--ds-success) 40%, transparent);
+}
+
+/* 划词摘录毛玻璃悬浮条 */
+.reader-sel-bar {
+  position: absolute;
+  transform: translateX(-50%);
+  z-index: 50;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 4px;
+  border-radius: 10px;
+  background: rgba(24, 26, 30, 0.92);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.28), 0 0 0 0.5px rgba(255, 255, 255, 0.14);
+}
+.reader-sel-bar button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 10px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.92);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.reader-sel-bar button:hover {
+  background: rgba(255, 255, 255, 0.14);
+}
+
+/* 右下角悬浮回到顶部 + 阅读进度胶囊 */
+.reader-back-top {
+  position: absolute;
+  right: 22px;
+  bottom: 22px;
+  z-index: 30;
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 0.5px solid var(--ds-divider);
+  background: var(--ds-popover);
+  color: var(--ds-text-secondary);
+  font-size: 12px;
+  font-weight: 550;
+  font-variant-numeric: tabular-nums;
+  box-shadow: var(--ds-elevation-200);
+  cursor: pointer;
+  transition: transform var(--ds-motion-swift), color var(--ds-motion-swift), border-color var(--ds-motion-swift);
+}
+.reader-back-top:hover {
+  transform: translateY(-1px);
+  color: var(--ds-text-primary);
+  border-color: var(--color-border-secondary);
+}
+
+/* 文末阅读收尾与知识沉淀卡 */
+.reader-end-card {
+  max-width: var(--reader-max-width, 720px);
+  margin: 44px auto 0;
+  padding: 18px 20px;
+  border-radius: 14px;
+  border: 0.5px solid var(--ds-divider);
+  background: var(--ds-surface-200);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.re-end-tip { display: flex; flex-direction: column; gap: 3px; }
+.re-end-title { font-size: 13.5px; font-weight: 600; color: var(--ds-text-primary); }
+.re-end-hint { font-size: 12px; color: var(--ds-text-tertiary); }
+.re-end-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.re-end-actions button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 8px;
+  border: 0.5px solid var(--ds-divider);
+  background: var(--ds-surface-100);
+  color: var(--ds-text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background var(--ds-motion-swift), color var(--ds-motion-swift), border-color var(--ds-motion-swift);
+}
+.re-end-actions button:hover:not(:disabled) {
+  color: var(--ds-text-primary);
+  border-color: var(--color-border-secondary);
+}
+.re-end-actions button.active {
+  background: var(--color-background-info);
+  color: var(--ds-brand-primary);
+  border-color: color-mix(in srgb, var(--ds-brand-primary) 35%, transparent);
+}
+.re-end-actions button.primary {
+  background: var(--ds-brand-primary);
+  color: var(--ds-brand-primary-text);
+  border-color: transparent;
+}
+.re-end-actions button.primary:hover:not(:disabled) { filter: brightness(1.08); }
+
+/* 阅读纸感配色全域一体覆盖（当选择独立阅读配色时，工具栏+文章头+正文+收尾卡完全融合） */
+html[data-reading-theme] .reader,
+html[data-reading-theme] .reader-bar,
+html[data-reading-theme] .reader-body {
+  background-color: var(--rt-bg) !important;
+  color: var(--rt-fg);
+}
+html[data-reading-theme] .reader-bar,
+html[data-reading-theme] .reader-hero,
+html[data-reading-theme] .reader-content h2 {
+  border-bottom-color: var(--rt-hr);
+}
+html[data-reading-theme] .reader-title,
+html[data-reading-theme] .reader-content h1,
+html[data-reading-theme] .reader-content h2,
+html[data-reading-theme] .reader-content h3,
+html[data-reading-theme] .reader-content h4,
+html[data-reading-theme] .reader-content strong,
+html[data-reading-theme] .re-end-title {
+  color: var(--rt-heading) !important;
+}
+html[data-reading-theme] .reader-content { color: var(--rt-fg) !important; }
+html[data-reading-theme] .reader-meta-bar,
+html[data-reading-theme] .rm-item,
+html[data-reading-theme] .re-end-hint,
+html[data-reading-theme] .rb-toggle {
+  color: var(--rt-meta);
+}
+html[data-reading-theme] .reader-content a,
+html[data-reading-theme] .rb-mindmap-btn {
+  color: var(--rt-link) !important;
+}
+html[data-reading-theme] .reader-content blockquote {
+  background: var(--rt-blockquote-bg) !important;
+  border-left-color: var(--rt-blockquote-border) !important;
+  color: var(--rt-blockquote-fg) !important;
+}
+html[data-reading-theme] .reader-content pre,
+html[data-reading-theme] .reader-content code {
+  background: var(--rt-code-bg) !important;
+  color: var(--rt-code-fg) !important;
+  border-color: var(--rt-table-border);
+}
+html[data-reading-theme] .reader-content table,
+html[data-reading-theme] .reader-content th,
+html[data-reading-theme] .reader-content td {
+  border-color: var(--rt-table-border) !important;
+}
+html[data-reading-theme] .reader-content th,
+html[data-reading-theme] .reader-end-card {
+  background: var(--rt-th-bg) !important;
+  border-color: var(--rt-table-border);
+}
+html[data-reading-theme] .reader-content hr { border-top-color: var(--rt-hr) !important; }
+html[data-reading-theme] .reader-progress-fill { background: var(--rt-link); }
+
+/* ===== 左侧悬浮大纲尺（TOC）实质内容与展开卡片升级 ===== */
+.toc-rail-head {
+  display: none;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  padding: 2px 4px 7px;
+  margin-bottom: 4px;
+  border-bottom: 0.5px solid var(--ds-divider);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ds-text-tertiary);
+}
+.toc-rail-count { font-weight: 400; font-variant-numeric: tabular-nums; }
+.reader-toc-rail.is-open .toc-rail-head { display: flex; }
+
+.reader-toc-rail.is-open .reader-toc-track {
+  width: 300px;
+  padding: 10px 10px 10px 10px;
+  gap: 4px;
+}
+.reader-toc-rail.is-open .toc-tick {
+  height: auto;
+  align-items: flex-start;
+  padding: 6px 8px !important;
+  border-radius: 8px;
+  transition: background var(--ds-motion-swift);
+}
+.reader-toc-rail.is-open .toc-tick:hover {
+  background: var(--ds-on-surface);
+}
+.reader-toc-rail.is-open .toc-tick.is-active {
+  background: var(--color-background-info);
+}
+.reader-toc-rail.is-open .toc-tick__bar {
+  width: 3px !important;
+  height: 14px;
+  margin-top: 2px;
+  border-radius: 999px;
+}
+.reader-toc-rail.is-open .toc-tick.is-active .toc-tick__bar {
+  background: var(--ds-brand-primary);
+  box-shadow: none;
+}
+.toc-tick__body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+.reader-toc-rail.is-open .toc-tick__label {
+  max-width: 100%;
+  white-space: normal;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  line-height: 1.4;
+  font-size: 12.5px;
+  color: var(--ds-text-secondary);
+}
+.toc-tick__preview {
+  display: none;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--ds-text-tertiary);
+  overflow: hidden;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+}
+.reader-toc-rail.is-open .toc-tick.is-active .toc-tick__preview,
+.reader-toc-rail.is-open .toc-tick:hover .toc-tick__preview {
+  display: -webkit-box;
+}
+.reader-toc-rail.is-open .toc-tick.toc-lv-3 { padding-left: 16px !important; }
+.reader-toc-rail.is-open .toc-tick.toc-lv-4 { padding-left: 24px !important; }

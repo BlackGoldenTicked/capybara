@@ -1,10 +1,15 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useStore } from '../store'
 import type { Item } from '../env'
 import { Icon } from './icons'
 import { cleanArticleHtml, renderArticleHtml, plainTextFromHtml, buildToc, type TocHeading } from '../lib/reader'
 import { getAllReadingThemes, FOLLOW_UI_ID, getReadingThemeById } from '../lib/reading-themes'
 import { resolveDark, READING_FONT_OPTIONS, type ReadingLineHeight, type ReadingWidth } from '../lib/appearance'
+import {
+  computeReadingStats, formatArticleDate, extractHost,
+  saveArticleToBoard, saveExcerptToBoard, generateMindMapBoard
+} from '../lib/reader-kit'
+import { feedColor } from '../lib/feedColor'
 import { TweetEmbed } from './TweetEmbed'
 
 /** 秒数 → "mm:ss" / "h:mm:ss" */
@@ -18,33 +23,60 @@ function fmtDuration(sec: number): string {
   return h > 0 ? `${h}:${mm}:${ss}` : `${m}:${ss}`
 }
 
+interface SelectionBarState {
+  text: string
+  x: number
+  y: number
+}
+
 export function ReaderPane() {
-  const { selectedId, openInBrowser, appearance, updateAppearance, toggleZenMode } = useStore()
+  const {
+    selectedId, openInBrowser, appearance, updateAppearance, toggleZenMode, zenMode,
+    setStatus, boards, loadBoards, openBoard, showToast
+  } = useStore()
   const [item, setItem] = useState<Item | null>(null)
   const [loading, setLoading] = useState(false)
   const [noImg, setNoImg] = useState(false)
+  const [coverBroken, setCoverBroken] = useState(false)
   const [lightbox, setLightbox] = useState<string | null>(null)
   const [cleanHtml, setCleanHtml] = useState('')
   const bodyRef = useRef<HTMLDivElement>(null)
+  const contentRef = useRef<HTMLDivElement>(null)
   const [activeId, setActiveId] = useState('')
-  // 章节尺展开态：悬浮 / 聚焦时整列横条展开为文字
   const [tocOpen, setTocOpen] = useState(false)
+  const [scrollPct, setScrollPct] = useState(0)
+  const [showBackTop, setShowBackTop] = useState(false)
 
   const [fetchingReadme, setFetchingReadme] = useState(false)
+  const [readmeErr, setReadmeErr] = useState('')
+  const [readmeRetryTick, setReadmeRetryTick] = useState(0)
+
+  // Aa 排版浮层 & 存入白板浮层
   const [aaOpen, setAaOpen] = useState(false)
   const aaRef = useRef<HTMLDivElement>(null)
+  const [boardMenuOpen, setBoardMenuOpen] = useState(false)
+  const boardMenuRef = useRef<HTMLDivElement>(null)
+  const [makingMindMap, setMakingMindMap] = useState(false)
+
+  // 划词摘录悬浮条
+  const [selBar, setSelBar] = useState<SelectionBarState | null>(null)
 
   useEffect(() => {
-    if (!aaOpen) return
+    if (!aaOpen && !boardMenuOpen) return
     const onDown = (e: MouseEvent) => {
-      if (aaRef.current && !aaRef.current.contains(e.target as Node)) setAaOpen(false)
+      if (aaOpen && aaRef.current && !aaRef.current.contains(e.target as Node)) setAaOpen(false)
+      if (boardMenuOpen && boardMenuRef.current && !boardMenuRef.current.contains(e.target as Node)) setBoardMenuOpen(false)
     }
     window.addEventListener('mousedown', onDown)
     return () => window.removeEventListener('mousedown', onDown)
-  }, [aaOpen])
+  }, [aaOpen, boardMenuOpen])
 
-  // 按需取单条完整数据（含正文），列表不再全量传正文（性能优化 #1）
+  // 按需取单条完整数据
   useEffect(() => {
+    setSelBar(null)
+    setCoverBroken(false)
+    setScrollPct(0)
+    setShowBackTop(false)
     if (selectedId == null) { setItem(null); return }
     let alive = true
     setLoading(true)
@@ -54,13 +86,16 @@ export function ReaderPane() {
     return () => { alive = false }
   }, [selectedId])
 
+  // 切换文章时滚回顶部
+  useEffect(() => {
+    if (bodyRef.current) bodyRef.current.scrollTop = 0
+  }, [item?.id])
+
   // GitHub 条目：若 content_html 为空，自动拉取 README 并填充正文
-  const [readmeErr, setReadmeErr] = useState('')
-  const [readmeRetryTick, setReadmeRetryTick] = useState(0)
   useEffect(() => {
     setReadmeErr('')
     if (!item || item.source_type !== 'github') return
-    if (item.content_html) return // 已有正文（之前拉取过），直接用
+    if (item.content_html) return
     let alive = true
     setFetchingReadme(true)
     window.capybara.invoke('github:fetchReadme', item.id).then((r) => {
@@ -81,13 +116,13 @@ export function ReaderPane() {
     return () => { alive = false }
   }, [item?.id, item?.source_type, item?.content_html, readmeRetryTick])
 
-  // 异步清洗正文 HTML（Web Worker），避免大文章卡顿渲染线程
+  // 异步清洗正文 HTML（Web Worker）
   useEffect(() => {
     if (!item) { setCleanHtml(''); return }
-    const html = item.content_html
-    if (!html) { setCleanHtml(''); return }
+    const rawHtml = item.content_html
+    if (!rawHtml) { setCleanHtml(''); return }
     let alive = true
-    void cleanArticleHtml(html).then((clean) => { if (alive) setCleanHtml(clean) })
+    void cleanArticleHtml(rawHtml).then((clean) => { if (alive) setCleanHtml(clean) })
     return () => { alive = false }
   }, [item])
 
@@ -95,54 +130,199 @@ export function ReaderPane() {
     void (window.capybara.invoke('settings:get', 'reader_noimg') as Promise<string>).then((r) => setNoImg(r === '1'))
   }, [selectedId])
 
-  // 正文目录：从（清洗后的）正文 HTML 抽取标题或段落区块，并注入锚点 id
-  // 注意：useMemo 必须在 early return 之前执行（hooks 规则），但 item 在 selectedId 切换瞬间仍为 null；
-  // 这里用 `item?.content_html` 安全访问，避免在初次渲染时崩。
   const { html, toc } = useMemo(() => {
     const raw = cleanHtml || (item?.content_html ? renderArticleHtml(item.content_html) : '')
     if (!raw) return { html: '', toc: [] as TocHeading[] }
     const built = buildToc(raw)
-    // X 书签走官方 Embed 渲染，正文快照仅作失败兜底，不需要悬浮目录尺
     if (item?.source_type === 'x_bookmark') return { html: built.html, toc: [] as TocHeading[] }
     return built
   }, [cleanHtml, item])
 
-  // 点击目录项：平滑滚动到对应章节（与正文顶部留 18px 余白）
+  // 字数与预计阅读时间
+  const stats = useMemo(
+    () => computeReadingStats(html, item?.content_text || item?.summary || ''),
+    [html, item?.content_text, item?.summary]
+  )
+
+  // 正文渲染后自动为每个 <pre> 代码块注入「复制」按钮
+  useEffect(() => {
+    const root = contentRef.current
+    if (!root) return
+    const pres = Array.from(root.querySelectorAll('pre'))
+    const cleanups: Array<() => void> = []
+    for (const pre of pres) {
+      if (pre.querySelector('.code-copy-btn')) continue
+      pre.style.position = 'relative'
+      const btn = document.createElement('button')
+      btn.type = 'button'
+      btn.className = 'code-copy-btn'
+      btn.textContent = '复制'
+      const onClick = async (e: MouseEvent) => {
+        e.stopPropagation()
+        const code = pre.querySelector('code')?.textContent ?? pre.textContent ?? ''
+        try {
+          await navigator.clipboard.writeText(code.trim())
+          btn.textContent = '已复制 ✓'
+          btn.classList.add('copied')
+          setTimeout(() => { btn.textContent = '复制'; btn.classList.remove('copied') }, 1600)
+        } catch { /* ignore */ }
+      }
+      btn.addEventListener('click', onClick)
+      pre.appendChild(btn)
+      cleanups.push(() => { btn.removeEventListener('click', onClick); btn.remove() })
+    }
+    return () => { cleanups.forEach((fn) => fn()) }
+  }, [html])
+
+  // 滚动监听：同步 2px 阅读进度条 + 回到顶部胶囊 + 章节尺 scroll-spy
+  useEffect(() => {
+    const body = bodyRef.current
+    if (!body) return
+    let raf = 0
+    const compute = () => {
+      raf = 0
+      const maxScroll = body.scrollHeight - body.clientHeight
+      const pct = maxScroll > 20 ? Math.min(100, Math.max(0, Math.round((body.scrollTop / maxScroll) * 100))) : 0
+      setScrollPct(pct)
+      setShowBackTop(body.scrollTop > 320)
+
+      if (toc.length > 0) {
+        const bTop = body.getBoundingClientRect().top
+        const threshold = 110
+        let cur = toc[0]?.id || ''
+        for (const h of toc) {
+          const el = body.querySelector<HTMLElement>(`#${CSS.escape(h.id)}`)
+          if (!el) continue
+          const rel = el.getBoundingClientRect().top - bTop
+          if (rel - threshold <= 0) cur = h.id
+          else break
+        }
+        setActiveId((prev) => (prev === cur ? prev : cur))
+      } else {
+        setActiveId('')
+      }
+    }
+    const onScroll = () => {
+      setSelBar(null)
+      if (!raf) raf = requestAnimationFrame(compute)
+    }
+    body.addEventListener('scroll', onScroll, { passive: true })
+    compute()
+    return () => { body.removeEventListener('scroll', onScroll); if (raf) cancelAnimationFrame(raf) }
+  }, [toc, item?.id, html])
+
+  // 划词摘录：在正文内选中文字松手后弹出悬浮工具条
+  const handleMouseUp = () => {
+    const sel = window.getSelection()
+    if (!sel || sel.isCollapsed) { setSelBar(null); return }
+    const text = sel.toString().trim()
+    if (text.length < 2) { setSelBar(null); return }
+    const container = contentRef.current
+    if (!container || !sel.anchorNode || !container.contains(sel.anchorNode)) {
+      setSelBar(null)
+      return
+    }
+    try {
+      const rect = sel.getRangeAt(0).getBoundingClientRect()
+      const wrapRect = bodyRef.current?.getBoundingClientRect()
+      if (!wrapRect || rect.width === 0) return
+      const x = Math.min(wrapRect.width - 130, Math.max(130, rect.left - wrapRect.left + rect.width / 2))
+      const y = Math.max(14, rect.top - wrapRect.top - 44)
+      setSelBar({ text, x, y })
+    } catch {
+      setSelBar(null)
+    }
+  }
+
   const scrollToHeading = (id: string) => {
     const body = bodyRef.current
     if (!body) return
     const el = body.querySelector<HTMLElement>(`#${CSS.escape(id)}`)
     if (!el) return
-    const top = el.getBoundingClientRect().top - body.getBoundingClientRect().top + body.scrollTop - 18
+    const top = el.getBoundingClientRect().top - body.getBoundingClientRect().top + body.scrollTop - 20
     body.scrollTo({ top: Math.max(0, top), behavior: 'smooth' })
     setActiveId(id)
   }
 
-  // scroll-spy：正文滚动时高亮当前所在章节
-  useEffect(() => {
-    const body = bodyRef.current
-    if (!body) return
-    if (toc.length === 0) { setActiveId(''); return }
-    let raf = 0
-    const compute = () => {
-      raf = 0
-      const bTop = body.getBoundingClientRect().top
-      const threshold = 110
-      let cur = toc[0]?.id || ''
-      for (const h of toc) {
-        const el = body.querySelector<HTMLElement>(`#${CSS.escape(h.id)}`)
-        if (!el) continue
-        const rel = el.getBoundingClientRect().top - bTop
-        if (rel - threshold <= 0) cur = h.id
-        else break
-      }
-      setActiveId((prev) => (prev === cur ? prev : cur))
+  const handleSaveToBoard = async (boardId?: number | null) => {
+    if (!item) return
+    setBoardMenuOpen(false)
+    try {
+      const { board } = await saveArticleToBoard(item, boardId)
+      await loadBoards()
+      showToast(`已存入白板「${board.name}」`)
+    } catch (e) {
+      showToast('存入白板失败：' + (e as Error).message)
     }
-    const onScroll = () => { if (!raf) raf = requestAnimationFrame(compute) }
-    body.addEventListener('scroll', onScroll, { passive: true })
-    compute()
-    return () => { body.removeEventListener('scroll', onScroll); if (raf) cancelAnimationFrame(raf) }
-  }, [toc])
+  }
+
+  const handleCreateAndSaveBoard = async () => {
+    if (!item) return
+    setBoardMenuOpen(false)
+    try {
+      const name = `${(item.title || '知识笔记').slice(0, 14)}`
+      const board = await window.capybara.invoke('boards:create', name) as { id: number; name: string }
+      await saveArticleToBoard(item, board.id)
+      await loadBoards()
+      showToast(`已新建白板「${board.name}」并存入文章`)
+    } catch (e) {
+      showToast('创建白板失败：' + (e as Error).message)
+    }
+  }
+
+  const handleExcerptToBoard = async () => {
+    if (!item || !selBar) return
+    const quote = selBar.text
+    setSelBar(null)
+    window.getSelection()?.removeAllRanges()
+    try {
+      const { board } = await saveExcerptToBoard(item, quote)
+      await loadBoards()
+      showToast(`已摘录金句到白板「${board.name}」`)
+    } catch (e) {
+      showToast('摘录失败：' + (e as Error).message)
+    }
+  }
+
+  const handleCopyQuote = async () => {
+    if (!item || !selBar) return
+    const md = `> ${selBar.text}\n\n— [${item.title}](${item.url})`
+    setSelBar(null)
+    window.getSelection()?.removeAllRanges()
+    try {
+      await navigator.clipboard.writeText(md)
+      showToast('已复制 Markdown 引用')
+    } catch { /* ignore */ }
+  }
+
+  const handleSearchSelection = () => {
+    if (!selBar) return
+    const q = encodeURIComponent(selBar.text.slice(0, 120))
+    setSelBar(null)
+    openInBrowser(`https://www.google.com/search?q=${q}`)
+  }
+
+  const handleGenerateMindMap = async () => {
+    if (!item || makingMindMap) return
+    setMakingMindMap(true)
+    try {
+      const { board, nodeCount } = await generateMindMapBoard(item, html)
+      await loadBoards()
+      await openBoard(board.id)
+      showToast(`已生成知识花园脑图「${board.name}」（${nodeCount} 个节点）`)
+    } catch (e) {
+      showToast('生成脑图失败：' + (e as Error).message)
+    } finally {
+      setMakingMindMap(false)
+    }
+  }
+
+  const handleToggleStatus = async (status: 'later' | 'favorite') => {
+    if (!item) return
+    const next = item.status === status ? 'inbox' : status
+    await setStatus(item.id, next)
+    setItem((prev) => prev ? { ...prev, status: next } : prev)
+  }
 
   if (loading && selectedId != null) {
     return (
@@ -161,24 +341,29 @@ export function ReaderPane() {
   }
 
   if (selectedId == null || !item) {
-    return (<section className="reader"><div className="reader-empty">选择左侧条目开始阅读 · J / K 快速切换 · ⌘K 全局搜索</div></section>)
+    return (
+      <section className="reader">
+        <div className="reader-empty">
+          <div className="reader-empty-inner">
+            <Icon name="book" size={28} />
+            <p className="re-title">选择左侧任意条目开始阅读</p>
+            <p className="re-sub">J / K 快速切换 · 划词可摘录到白板 · 支持一键生成知识花园脑图</p>
+          </div>
+        </div>
+      </section>
+    )
   }
 
-  // X（Twitter）书签：改用官方 Embedded Post 渲染（区别于 RSS 的文章式正文）
   const isTweet = item.source_type === 'x_bookmark'
-  // Embed 明暗跟随阅读主题；阅读主题为「跟随界面」或无效时回退到 UI 明暗
   const embedTheme: 'dark' | 'light' = (() => {
     const rt = appearance.readingTheme
     if (rt && rt !== FOLLOW_UI_ID) { const t = getReadingThemeById(rt); if (t) return t.mode }
     return resolveDark(appearance.theme) ? 'dark' : 'light'
   })()
 
-  // GitHub 条目正在拉取 README 时的提示
   const showReadmeLoading = item.source_type === 'github' && !html && fetchingReadme
-
   const toggleNoImg = () => { const v = !noImg; setNoImg(v); void window.capybara.invoke('settings:set', 'reader_noimg', v ? '1' : '0') }
 
-  // 正文内点击：图片 → 灯箱；链接 → 系统默认浏览器打开（不在应用内跳转）
   const onContentClick = (e: React.MouseEvent) => {
     const img = (e.target as HTMLElement).closest('img[data-zoom]') as HTMLImageElement | null
     if (img && img.getAttribute('src')) {
@@ -194,7 +379,6 @@ export function ReaderPane() {
   }
 
   const contentClass = `reader-content ${noImg ? 'no-img' : ''}`
-
   const allThemes = getAllReadingThemes()
   const darkThemes = allThemes.filter((t) => t.mode === 'dark')
   const lightThemes = allThemes.filter((t) => t.mode === 'light')
@@ -204,14 +388,94 @@ export function ReaderPane() {
     updateAppearance({ fontScale: next / 14 })
   }
 
+  const sourceLabel = item.source_name || extractHost(item.url) || '来源'
+  const pubDate = formatArticleDate(item.published_at || item.fetched_at)
+  const coverSrc = !noImg && !coverBroken && !isTweet && item.source_type !== 'github' && item.cover_path
+    ? `capybara-img://${item.cover_path}`
+    : ''
+
   return (
     <section className="reader">
+      {/* 顶部工具栏 + 2px 实时阅读进度条 */}
       <div className="reader-bar">
-        <button className="rb-toggle" onClick={toggleZenMode} title="专注模式：隐藏侧栏与列表，全屏阅读"><Icon name="maximize" size={14} /> 专注</button>
-        <button className={`rb-toggle ${noImg ? 'on' : ''}`} onClick={toggleNoImg} title="隐藏正文中的图片 / 视频，纯文字阅读"><Icon name={noImg ? 'eye' : 'eyeOff'} size={14} /> 无图模式</button>
+        <button className={`rb-toggle ${zenMode ? 'on' : ''}`} onClick={toggleZenMode} title="专注模式：隐藏侧栏与列表，全屏阅读 (Esc 退出)">
+          <Icon name="maximize" size={14} /> <span>{zenMode ? '退出专注' : '专注'}</span>
+        </button>
+        <button className={`rb-toggle ${noImg ? 'on' : ''}`} onClick={toggleNoImg} title="隐藏正文中的图片 / 视频，纯文字阅读">
+          <Icon name={noImg ? 'eye' : 'eyeOff'} size={14} /> <span>无图</span>
+        </button>
+
         <div className="rb-spacer" />
 
-        {/* Aa 实时阅读排版浮层：阅读字体 / 字号 / 行距 / 栏宽 / 纸感配色 */}
+        {/* 快捷状态操作 */}
+        <button
+          className={`rb-toggle ${item.status === 'later' ? 'on' : ''}`}
+          onClick={() => void handleToggleStatus('later')}
+          title="稍后读"
+        >
+          <Icon name="later" size={14} />
+        </button>
+        <button
+          className={`rb-toggle ${item.status === 'favorite' ? 'on' : ''}`}
+          onClick={() => void handleToggleStatus('favorite')}
+          title="标星收藏"
+        >
+          <Icon name="favorite" size={14} fill={item.status === 'favorite' ? 'currentColor' : 'none'} />
+        </button>
+
+        <span className="rb-sep" />
+
+        {/* 存入白板 */}
+        <div className="rb-pop-wrap" ref={boardMenuRef}>
+          <button
+            className={`rb-toggle ${boardMenuOpen ? 'on' : ''}`}
+            onClick={() => { void loadBoards(); setBoardMenuOpen((v) => !v) }}
+            title="将本文作为卡片存入知识白板"
+          >
+            <Icon name="board" size={14} /> <span>存到白板</span>
+          </button>
+          {boardMenuOpen && (
+            <div className="rb-board-menu" onClick={(e) => e.stopPropagation()}>
+              <div className="rb-menu-title">选择目标白板</div>
+              {boards.length === 0 ? (
+                <button className="rb-menu-item" onClick={() => void handleSaveToBoard(null)}>
+                  <Icon name="plus" size={13} /> 自动创建「知识花园」并存入
+                </button>
+              ) : (
+                boards.map((b) => (
+                  <button key={b.id} className="rb-menu-item" onClick={() => void handleSaveToBoard(b.id)}>
+                    <Icon name="board" size={13} /> <span>{b.name || '未命名白板'}</span>
+                  </button>
+                ))
+              )}
+              <div className="rb-menu-sep" />
+              <button className="rb-menu-item accent" onClick={() => void handleCreateAndSaveBoard()}>
+                <Icon name="plus" size={13} /> 新建白板并存入
+              </button>
+            </div>
+          )}
+        </div>
+
+        {/* 一键生成知识花园脑图 */}
+        <button
+          className="rb-toggle rb-mindmap-btn"
+          onClick={() => void handleGenerateMindMap()}
+          disabled={makingMindMap}
+          title="自动提炼文章大纲与要点，在白板中生成可编辑的知识花园脑图"
+        >
+          <Icon name={makingMindMap ? 'refresh' : 'sparkles'} size={14} className={makingMindMap ? 'spin' : ''} />
+          <span>{makingMindMap ? '生成中…' : '知识脑图'}</span>
+        </button>
+
+        <button
+          className="rb-toggle"
+          onClick={(e) => openInBrowser(item.url, { x: e.clientX, y: e.clientY })}
+          title="在系统默认浏览器中打开原网页"
+        >
+          <Icon name="external" size={14} /> <span>原文</span>
+        </button>
+
+        {/* Aa 实时阅读排版浮层 */}
         <div className="rb-aa-wrap" ref={aaRef}>
           <button
             className={`rb-toggle ${aaOpen ? 'on' : ''}`}
@@ -296,12 +560,55 @@ export function ReaderPane() {
             </div>
           )}
         </div>
-      </div>
-      <div className="reader-body-wrap">
-        <div className="reader-body" ref={bodyRef}>
-          <a className="reader-title-link" href={item.url} onClick={(e) => { e.preventDefault(); openInBrowser(item.url, { x: e.clientX, y: e.clientY }) }} title="用系统默认浏览器打开"><h2 className="reader-title">{item.title}</h2></a>
-          <p className="reader-meta">{item.author || item.source_name}</p>
 
+        {/* 2px 实时阅读进度条 */}
+        {scrollPct > 0 && (
+          <div className="reader-progress" aria-hidden="true">
+            <div className="reader-progress-fill" style={{ width: `${scrollPct}%` }} />
+          </div>
+        )}
+      </div>
+
+      <div className="reader-body-wrap">
+        <div className="reader-body" ref={bodyRef} onMouseUp={handleMouseUp}>
+          {/* 杂志级文章头（Hero Header） */}
+          <header className="reader-hero">
+            <div className="reader-meta-bar">
+              <span className="rm-source">
+                <span className="rm-dot" style={{ background: feedColor(sourceLabel) }} />
+                {sourceLabel}
+              </span>
+              {item.author && item.author !== sourceLabel && (
+                <span className="rm-item">· {item.author}</span>
+              )}
+              {pubDate && <span className="rm-item">· {pubDate}</span>}
+              {stats.chars > 0 && (
+                <span className="rm-item">· 约 {stats.minutes} 分钟（{stats.chars.toLocaleString()} 字）</span>
+              )}
+            </div>
+
+            <a
+              className="reader-title-link"
+              href={item.url}
+              onClick={(e) => { e.preventDefault(); openInBrowser(item.url, { x: e.clientX, y: e.clientY }) }}
+              title="点击在系统默认浏览器打开原文"
+            >
+              <h1 className="reader-title">{item.title}</h1>
+            </a>
+
+            {coverSrc && (
+              <figure className="reader-cover">
+                <img
+                  src={coverSrc}
+                  alt={item.title}
+                  onError={() => setCoverBroken(true)}
+                  onClick={() => setLightbox(coverSrc)}
+                />
+              </figure>
+            )}
+          </header>
+
+          {/* 正文渲染区 */}
           {isTweet ? (
             <TweetEmbed
               url={item.url}
@@ -311,17 +618,19 @@ export function ReaderPane() {
               onOpenExternal={(u) => openInBrowser(u)}
               fallback={
                 html
-                  ? <div className={contentClass} onClick={onContentClick} dangerouslySetInnerHTML={{ __html: html }} />
-                  : <div className={`${contentClass} plain`} onClick={onContentClick}>{plainTextFromHtml(item.content_text || item.summary) || '（无正文快照）'}</div>
+                  ? <div ref={contentRef} className={contentClass} onClick={onContentClick} dangerouslySetInnerHTML={{ __html: html }} />
+                  : <div ref={contentRef} className={`${contentClass} plain`} onClick={onContentClick}>{plainTextFromHtml(item.content_text || item.summary) || '（无正文快照）'}</div>
               }
             />
           ) : item.kind === 'podcast' ? (
             <div className="media-podcast">
-              {item.media_url
-                ? <audio controls src={item.media_url} className="podcast-player" preload="none" />
-                : <p className="media-empty">该期暂无音频链接</p>}
-              {item.duration > 0 && <div className="podcast-meta">时长 {fmtDuration(item.duration)}</div>}
-              {html && <div className={contentClass} onClick={onContentClick} dangerouslySetInnerHTML={{ __html: html }} />}
+              {item.media_url ? (
+                <audio controls preload="metadata" src={item.media_url} className="podcast-player" />
+              ) : (
+                <p className="media-empty">该条目未包含可播放音频链接。</p>
+              )}
+              {item.duration > 0 && <p className="podcast-meta">时长 {fmtDuration(item.duration)}</p>}
+              {html && <div ref={contentRef} className={contentClass} onClick={onContentClick} dangerouslySetInnerHTML={{ __html: html }} />}
               {item.transcript && (
                 <details className="podcast-transcript">
                   <summary>转录文稿（ASR）</summary>
@@ -339,11 +648,11 @@ export function ReaderPane() {
               ) : (
                 <a className="video-fallback" href={item.url} onClick={(e) => { e.preventDefault(); openInBrowser(item.url, { x: e.clientX, y: e.clientY }) }}>无法内嵌播放，用浏览器打开</a>
               )}
-              {html && <div className={contentClass} onClick={onContentClick} dangerouslySetInnerHTML={{ __html: html }} />}
+              {html && <div ref={contentRef} className={contentClass} onClick={onContentClick} dangerouslySetInnerHTML={{ __html: html }} />}
             </div>
           ) : (
             html
-              ? <div className={contentClass} onClick={onContentClick} dangerouslySetInnerHTML={{ __html: html }} />
+              ? <div ref={contentRef} className={contentClass} onClick={onContentClick} dangerouslySetInnerHTML={{ __html: html }} />
               : showReadmeLoading
                 ? <div className={`${contentClass} plain`}><p style={{ color: 'var(--ds-text-secondary)' }}>正在从 GitHub 拉取 README…</p></div>
                 : item.source_type === 'github' && readmeErr
@@ -354,7 +663,54 @@ export function ReaderPane() {
                       {(item.content_text || item.summary) && <p style={{ marginTop: 14 }}>{plainTextFromHtml(item.content_text || item.summary)}</p>}
                     </div>
                   )
-                  : <div className={`${contentClass} plain`} onClick={onContentClick}>{plainTextFromHtml(item.content_text || item.summary) || '（无正文快照，等待采集器抓取全文）'}</div>
+                  : <div ref={contentRef} className={`${contentClass} plain`} onClick={onContentClick}>{plainTextFromHtml(item.content_text || item.summary) || '（无正文快照，可点击右上角「原文」在浏览器查看）'}</div>
+          )}
+
+          {/* 文末阅读收尾与知识沉淀卡 */}
+          {!showReadmeLoading && (
+            <footer className="reader-end-card">
+              <div className="re-end-tip">
+                <span className="re-end-title">阅读收尾 · 沉淀到知识花园</span>
+                <span className="re-end-hint">提示：在正文中任意划词，可直接摘录金句到白板</span>
+              </div>
+              <div className="re-end-actions">
+                <button className={item.status === 'later' ? 'active' : ''} onClick={() => void handleToggleStatus('later')}>
+                  <Icon name="later" size={13} /> {item.status === 'later' ? '已在稍后读' : '稍后读'}
+                </button>
+                <button className={item.status === 'favorite' ? 'active' : ''} onClick={() => void handleToggleStatus('favorite')}>
+                  <Icon name="favorite" size={13} fill={item.status === 'favorite' ? 'currentColor' : 'none'} /> {item.status === 'favorite' ? '已收藏' : '标星收藏'}
+                </button>
+                <button onClick={() => void handleSaveToBoard(null)}>
+                  <Icon name="board" size={13} /> 存入白板
+                </button>
+                <button className="primary" onClick={() => void handleGenerateMindMap()} disabled={makingMindMap}>
+                  <Icon name={makingMindMap ? 'refresh' : 'sparkles'} size={13} className={makingMindMap ? 'spin' : ''} />
+                  {makingMindMap ? '生成脑图中…' : '一键生成知识脑图'}
+                </button>
+                <button onClick={(e) => openInBrowser(item.url, { x: e.clientX, y: e.clientY })}>
+                  <Icon name="external" size={13} /> 原网页
+                </button>
+              </div>
+            </footer>
+          )}
+
+          {/* 划词摘录悬浮工具条 */}
+          {selBar && (
+            <div
+              className="reader-sel-bar"
+              style={{ left: selBar.x, top: selBar.y }}
+              onMouseDown={(e) => e.preventDefault()}
+            >
+              <button onClick={() => void handleExcerptToBoard()} title="将选中金句保存到知识白板">
+                <Icon name="board" size={13} /> 摘录到白板
+              </button>
+              <button onClick={() => void handleCopyQuote()} title="复制为带来源链接的 Markdown 引用">
+                <Icon name="link" size={13} /> 复制引用
+              </button>
+              <button onClick={handleSearchSelection} title="在系统浏览器中搜索选中内容">
+                <Icon name="search" size={13} /> 搜索
+              </button>
+            </div>
           )}
 
           {lightbox && (
@@ -365,6 +721,18 @@ export function ReaderPane() {
           )}
         </div>
 
+        {/* 右下角悬浮回到顶部 + 阅读进度胶囊 */}
+        {showBackTop && (
+          <button
+            className="reader-back-top"
+            onClick={() => bodyRef.current?.scrollTo({ top: 0, behavior: 'smooth' })}
+            title="回到文章顶部"
+          >
+            <span>↑ {scrollPct}%</span>
+          </button>
+        )}
+
+        {/* 左侧悬浮章节大纲尺 */}
         {toc.length > 0 && (
           <nav
             className={`reader-toc-rail ${tocOpen ? 'is-open' : ''}`}
@@ -375,22 +743,27 @@ export function ReaderPane() {
             onBlur={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setTocOpen(false) }}
           >
             <div className="reader-toc-track">
+              <div className="toc-rail-head">
+                <span>文章大纲</span>
+                <span className="toc-rail-count">{toc.length} 节</span>
+              </div>
               {toc.map((h) => {
-                // 折叠态横条宽度正比于该章节内容字符数（章节体量提示），clamp 12–30px
-                const w = Math.max(12, Math.min(30, 12 + Math.floor(h.sectionChars / 60)))
+                const w = Math.max(12, Math.min(28, 12 + Math.floor(h.sectionChars / 80)))
                 const isActive = activeId === h.id
                 return (
                   <button
                     key={h.id}
                     type="button"
-                    className={`toc-tick ${isActive ? 'is-active' : ''}`}
-                    style={{ '--tick-w': `${w}px` } as React.CSSProperties}
-                    aria-label={h.text}
-                    aria-current={isActive ? 'true' : undefined}
+                    className={`toc-tick toc-lv-${h.level} ${isActive ? 'is-active' : ''}`}
                     onClick={() => scrollToHeading(h.id)}
+                    title={h.preview ? `${h.text}\n${h.preview}` : h.text}
+                    aria-current={isActive ? 'location' : undefined}
                   >
-                    <span className="toc-tick__bar" aria-hidden="true" />
-                    <span className="toc-tick__label">{h.text}</span>
+                    <span className="toc-tick__bar" style={{ width: w }} />
+                    <span className="toc-tick__body">
+                      <span className="toc-tick__label">{h.text}</span>
+                      {h.preview && <span className="toc-tick__preview">{h.preview}</span>}
+                    </span>
                   </button>
                 )
               })}

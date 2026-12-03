@@ -209,6 +209,25 @@ function extractSectionLength(h: Element): number {
  * 用于正文阅读左侧的「悬浮快速跳转尺」：每段对应一个章节/区块，hover 弹出带预览的浮动卡片，
  * 点击平滑滚动，滚动时高亮当前所在横杠。
  */
+/** 判断标题是否仅为无实质意义的序号/编号（如 "1"、"02."、"Part 1"、"一、"） */
+function isBareNumberHeading(text: string): boolean {
+  const t = text.trim()
+  if (!t) return true
+  if (/^[#第]?\s*\d{1,3}\s*[.、:：)）\-—]?$/i.test(t)) return true
+  if (/^[一二三四五六七八九十百]+[、.．:：]?$/.test(t)) return true
+  if (/^(step|part|section|chapter|item|tip|point|no\.?)\s*\d{1,3}\s*[:：.\-—]?$/i.test(t)) return true
+  return false
+}
+
+/** 从一段文本中抽取简明可读的核心首句（用于补全无实质内容标题或段落大纲） */
+function extractLeadTitle(text: string, maxLen = 30): string {
+  const clean = text.replace(/^[\d一二三四五六七八九十]+[.、)）\s\-—]+/, '').replace(/\s+/g, ' ').trim()
+  if (!clean) return ''
+  const m = clean.match(/^([^。！？.!?\n]{6,34})/)
+  const raw = m ? m[1].trim() : clean.slice(0, maxLen).trim()
+  return raw.length > maxLen ? raw.slice(0, maxLen).trimEnd() + '…' : raw
+}
+
 export function buildToc(rawHtml: string): { html: string; toc: TocHeading[] } {
   if (!rawHtml || !rawHtml.trim()) return { html: rawHtml, toc: [] }
   let doc: Document
@@ -223,10 +242,22 @@ export function buildToc(rawHtml: string): { html: string; toc: TocHeading[] } {
 
   if (heads.length >= 2) {
     heads.forEach((h, i) => {
-      const text = (h.textContent ?? '').replace(/\s+/g, ' ').trim()
-      if (!text) return
+      const rawText = (h.textContent ?? '').replace(/\s+/g, ' ').trim()
+      if (!rawText) return
       const level = Number(h.tagName[1]) || 1
-      if (level < 2 && heads.length > 2) return // 若有多个 h2-h6，跳过顶层 h1 避免与文章主标题重复
+      if (level < 2 && heads.length > 2) return
+      const preview = extractPreviewFromHeading(h)
+      const sectionChars = extractSectionLength(h)
+
+      // 若原标题仅是 "1" / "2" / "Part 1" 等无实质序号，自动拼接后文首句作为实质标题
+      let text = rawText
+      if (isBareNumberHeading(rawText) && preview) {
+        const lead = extractLeadTitle(preview, 26)
+        if (lead) text = `${rawText.replace(/[.、:：]+$/, '')} · ${lead}`
+      } else if (isBareNumberHeading(rawText) && !preview) {
+        return // 纯数字且后面无正文，跳过无意义噪声节点
+      }
+
       let base = text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '-').replace(/^-+|-+$/g, '')
       if (!base) base = `h${i}`
       const used = seen.get(base) ?? 0
@@ -234,44 +265,44 @@ export function buildToc(rawHtml: string): { html: string; toc: TocHeading[] } {
       seen.set(base, used + 1)
       const id = `toc-${slug}`
       h.setAttribute('id', id)
-      const preview = extractPreviewFromHeading(h)
-      const sectionChars = extractSectionLength(h)
       toc.push({ id, text, level, preview, sectionChars })
     })
   }
 
-  // 若文章没有足够 heading，则自动从正文段落/代码块/引用等区块中提取跳转定位点
+  // 若文章没有足够有意义的 heading：仅在长文（>= 400 字）时智能提取核心段落大纲，短文不硬凑横线
   if (toc.length < 2) {
     toc.length = 0
-    const blocks = Array.from(doc.querySelectorAll('p, blockquote, pre, li, article > div, section > div'))
-    const validBlocks = blocks.filter((b) => {
-      const t = (b.textContent ?? '').replace(/\s+/g, ' ').trim()
-      return t.length >= 18
-    })
-
-    // 段落较多时按步长抽样，保持 6-24 个适度横杠阵列
-    const step = validBlocks.length > 20 ? Math.ceil(validBlocks.length / 16) : 1
-
-    validBlocks.forEach((b, i) => {
-      if (i % step !== 0 && i !== validBlocks.length - 1) return
-      const fullText = (b.textContent ?? '').replace(/\s+/g, ' ').trim()
-      if (!fullText) return
-
-      const firstSentenceMatch = fullText.match(/^([^。！？.!?\n]{6,38}[。！？.!?\n]?)/)
-      const title = firstSentenceMatch ? firstSentenceMatch[1].trim() : fullText.slice(0, 32).trim() + (fullText.length > 32 ? '…' : '')
-      const rest = fullText.slice(title.length).trim() || fullText
-      const preview = rest.length > 120 ? rest.slice(0, 120).trimEnd() + '…' : rest
-
-      const id = `toc-p-${i}`
-      b.setAttribute('id', id)
-      toc.push({
-        id,
-        text: title,
-        level: 2,
-        preview: preview !== title ? preview : '',
-        sectionChars: fullText.length
+    const totalChars = (doc.body?.textContent ?? '').replace(/\s+/g, '').length
+    if (totalChars >= 400) {
+      const blocks = Array.from(doc.querySelectorAll('p, blockquote, li'))
+      const validBlocks = blocks.filter((b) => {
+        const t = (b.textContent ?? '').replace(/\s+/g, ' ').trim()
+        // 排除纯 URL、纯数字编号或过短文本
+        if (t.length < 28) return false
+        if (/^https?:\/\/\S+$/i.test(t)) return false
+        if (isBareNumberHeading(t)) return false
+        return true
       })
-    })
+
+      // 抽样保持 4-12 个高信息量关键节点
+      const step = validBlocks.length > 12 ? Math.ceil(validBlocks.length / 10) : 1
+      validBlocks.forEach((b, i) => {
+        if (i % step !== 0 && i !== validBlocks.length - 1) return
+        const fullText = (b.textContent ?? '').replace(/\s+/g, ' ').trim()
+        const title = extractLeadTitle(fullText, 28)
+        if (!title || title.length < 6) return
+        const preview = fullText.length > 88 ? fullText.slice(0, 88).trimEnd() + '…' : fullText
+        const id = `toc-p-${i}`
+        b.setAttribute('id', id)
+        toc.push({
+          id,
+          text: title,
+          level: 2,
+          preview: preview !== title ? preview : '',
+          sectionChars: fullText.length
+        })
+      })
+    }
   }
 
   const html = doc.body?.innerHTML ?? rawHtml

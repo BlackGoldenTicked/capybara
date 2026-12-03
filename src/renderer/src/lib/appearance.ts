@@ -77,19 +77,16 @@ export const THEME_OPTIONS: Array<{ key: ThemeMode; label: string }> = [
   { key: 'dark', label: '暗色' }
 ]
 
-/** 精选 UI 颜色主题（5 套 + 默认松石纸白 = 6 套），保留所有历史 key 兼容 themes.css */
+/** 精选 UI 颜色主题（仅保留 4 套纯中性底色 + 克制强调色，绝不全屏染色） */
 export const COLOR_THEMES: Array<{ key: ColorThemeKey; label: string; preview: string }> = [
-  { key: 'claude', label: '陶土暖', preview: 'linear-gradient(135deg,#d97757,#faf9f5)' },
-  { key: 'azure', label: '晴空蓝', preview: 'linear-gradient(135deg,#0a64d6,#7fc3ff)' },
-  { key: 'ocean', label: '碧海青', preview: 'linear-gradient(135deg,#0b6a9e,#7dd3fc)' },
-  { key: 'forest-pine', label: '松林翠', preview: 'linear-gradient(135deg,#15803d,#86efac)' },
-  { key: 'mist-slate', label: '雾灰岩', preview: 'linear-gradient(135deg,#475569,#cbd5e1)' }
+  { key: 'claude', label: '暖纸陶土', preview: 'linear-gradient(135deg,#141413 42%,#d97757 42%,#faf9f5 100%)' },
+  { key: 'azure', label: '苹果蓝', preview: 'linear-gradient(135deg,#0a64d6 45%,#f5f5f5 45%)' },
+  { key: 'mist-slate', label: '雾灰岩', preview: 'linear-gradient(135deg,#475569 45%,#f7f8fa 45%)' }
 ]
 
-/** 兼容历史已选主题 key */
+/** 仅允许无全屏染色的中性基底主题，历史花哨主题自动平滑回退到默认「极简石墨」 */
 export const KNOWN_COLOR_THEME_KEYS = new Set<string>([
-  'azure', 'claude', 'ocean', 'snow-cinnabar', 'vibrant',
-  'sunset-rose', 'forest-pine', 'lavender-dusk', 'honey-amber', 'mist-slate', 'coral-warm'
+  'claude', 'azure', 'mist-slate'
 ])
 
 export const READING_FONT_OPTIONS: Array<{ key: ReadingFontPreset; label: string }> = [

@@ -352,39 +352,39 @@ html[data-theme="honey-amber"].dark {
 
 /* ── 10) mist-slate · 雾灰岩 ── */
 html[data-theme="mist-slate"] {
-  --ds-text-primary: #1e293b;
-  --ds-text-secondary: rgba(30,41,59,0.62);
-  --ds-text-tertiary: rgba(30,41,59,0.4);
+  --ds-text-primary: #1e242b;
+  --ds-text-secondary: rgba(30,36,43,0.62);
+  --ds-text-tertiary: rgba(30,36,43,0.44);
   --ds-brand-primary: #475569;
-  --ds-brand-primary-text: rgba(255,255,255,0.92);
-  --ds-selection-bg: rgba(71,85,105,0.92);
+  --ds-brand-primary-text: rgba(255,255,255,0.95);
+  --ds-selection-bg: rgba(71,85,105,0.22);
   --ds-glow-rgb: 71,85,105;
   --ds-accent: #64748b;
-  --ds-accent-text: rgba(255,255,255,0.92);
+  --ds-accent-text: rgba(255,255,255,0.95);
   --ds-icon: #64748b;
-  --ds-surface-100: #f8fafc;
-  --ds-surface-200: #f1f5f9;
-  --ds-surface-300: #e2e8f0;
-  --ds-surface-400: #cbd5e1;
-  --ds-on-surface: rgba(71,85,105,0.06);
+  --ds-surface-100: #ffffff;
+  --ds-surface-200: #f7f8fa;
+  --ds-surface-300: #f1f3f6;
+  --ds-surface-400: #e7ebf0;
+  --ds-on-surface: rgba(30,36,43,0.05);
 }
 
 html[data-theme="mist-slate"].dark {
-  --ds-text-primary: #e2e8f0;
-  --ds-text-secondary: rgba(226,232,240,0.62);
-  --ds-text-tertiary: rgba(226,232,240,0.38);
+  --ds-text-primary: #e5e7eb;
+  --ds-text-secondary: rgba(229,231,235,0.62);
+  --ds-text-tertiary: rgba(229,231,235,0.4);
   --ds-brand-primary: #94a3b8;
   --ds-brand-primary-text: rgba(15,23,42,0.96);
-  --ds-selection-bg: rgba(148,163,184,0.92);
+  --ds-selection-bg: rgba(148,163,184,0.28);
   --ds-glow-rgb: 148,163,184;
   --ds-accent: #94a3b8;
   --ds-accent-text: rgba(15,23,42,0.96);
-  --ds-icon: #cbd5e1;
-  --ds-surface-100: #0f172a;
-  --ds-surface-200: #1e293b;
-  --ds-surface-300: #334155;
-  --ds-surface-400: #475569;
-  --ds-on-surface: rgba(148,163,184,0.08);
+  --ds-icon: #9ca3af;
+  --ds-surface-100: #22252a;
+  --ds-surface-200: #1a1c20;
+  --ds-surface-300: #14161a;
+  --ds-surface-400: #101215;
+  --ds-on-surface: rgba(255,255,255,0.06);
 }
 
 /* ── 11) coral-warm · 珊瑚暖 ── */
