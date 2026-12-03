@@ -1,745 +1,1449 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+/**
+ * Capybara 商用级知识白板（深度参考 Canvasight 架构）：
+ * - 单向稳定数据流：XYFlow 原生持有拖拽坐标与选中状态，彻底杜绝 setRfNodes ↔ onSelectionChange 循环闪烁；
+ * - Ref-backed BoardActionsProvider：节点回调引用永久稳定，React.memo 精准生效；
+ * - 极速内联编辑：笔记支持 TipTap WYSIWYG Markdown 实时排版，链接支持卡内 URL 表单，分组支持单击改名与色标；
+ * - 完整空间工作流：语义分组（折叠+跨界聚合边）、拖线/点击手柄创建菜单、智能排版、右侧大纲与 Markdown 导出抽屉。
+ */
+
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  Background,
+  BackgroundVariant,
+  MiniMap,
+  ReactFlow,
+  ReactFlowProvider,
+  SelectionMode,
+  useNodesState,
+  useReactFlow,
+  type Connection,
+  type Edge,
+  type Node,
+  type OnConnectEnd,
+  type OnNodeDrag
+} from '@xyflow/react'
+import '@xyflow/react/dist/style.css'
 import { useStore } from '../store'
-import type { ItemRow, Card, CardKind, CardPayload, BoardLink } from '../env'
+import type { BoardLink, Card, CardKind, ItemRow } from '../env'
+import {
+  computeGroupBounds,
+  computeSmartLayout,
+  deriveVisibleGraph,
+  estimateCardSize,
+  GROUP_COLLAPSED_H,
+  GROUP_COLLAPSED_W,
+  parsePayload,
+  patchPayload
+} from '../lib/board-graph'
+import { BoardActionsProvider, type BoardNodeActions } from './board/BoardActionsContext'
+import { AssetNode, GroupNode, LinkNode, NoteNode, RefNode, type BoardNodeData } from './board/BoardNodes'
+import { BoardEdge, type BoardEdgeData } from './board/BoardEdge'
+import { BoardRightDrawer, type BoardDrawerMode } from './board/BoardRightDrawer'
 import { CardEditor } from './CardEditor'
-import { Icon, type IconName } from './icons'
+import { Icon } from './icons'
 
-const CARD_TYPES: Array<{ kind: CardKind; label: string; icon: IconName; desc: string }> = [
-  { kind: 'text', label: '文本', icon: 'type', desc: '一段想法或笔记' },
-  { kind: 'link', label: '链接', icon: 'link', desc: '收藏一个网页' },
-  { kind: 'image', label: '图片', icon: 'image', desc: '本地或远程图片' },
-  { kind: 'video', label: '视频', icon: 'video', desc: '本地视频片段' },
-  { kind: 'file', label: '文件', icon: 'file', desc: '任意本地文件' },
-  { kind: 'ref', label: '引用条目', icon: 'ref', desc: '从信息流引用' }
-]
-
-function fmtSize(n?: number): string {
-  if (!n) return ''
-  if (n < 1024) return `${n} B`
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`
-  return `${(n / 1024 / 1024).toFixed(1)} MB`
+const NODE_TYPES = {
+  text: NoteNode,
+  ref: RefNode,
+  link: LinkNode,
+  image: AssetNode,
+  video: AssetNode,
+  file: AssetNode,
+  group: GroupNode
 }
-function safeParse(p: string): CardPayload { try { return p ? JSON.parse(p) : {} } catch { return {} } }
 
-/** 这些元素上的按下不应触发画布平移 / 也不应被画布吞掉点击 */
-const NO_PAN = 'button, a, input, textarea, .board-toolbar, .board-center-palette, .card-edit, .card-del, .card-link-dot'
+const EDGE_TYPES = {
+  scatter: BoardEdge
+}
 
-/** 框选多卡片的功能键（默认 Shift，仅硬编码；若需配置可从 settings 读取） */
+const ZOOM_PRESETS = [0.5, 0.75, 1, 1.25, 1.5, 2]
 
-export function BoardView() {
-  const { cards, links, activeBoardId, boards, createBoard, addRefCard, addCard, moveCard, deleteCard, showToast, addLink, deleteLink, updateLink, renameBoard, deleteBoard, autoPos } = useStore()
+interface ConnectMenuState {
+  screenX: number
+  screenY: number
+  flowX: number
+  flowY: number
+  fromCardId: number
+  direction: 'source' | 'target'
+}
+
+interface UndoSnapshot {
+  type: 'move' | 'delete'
+  cards: Card[]
+  links?: BoardLink[]
+}
+
+function setsEqual(a: Set<number>, b: Set<number>): boolean {
+  if (a.size !== b.size) return false
+  for (const v of a) if (!b.has(v)) return false
+  return true
+}
+
+function BoardCanvasInner() {
+  const {
+    cards,
+    links,
+    activeBoardId,
+    boards,
+    createBoard,
+    addCard,
+    updateCard,
+    moveCard,
+    deleteCard,
+    addLink,
+    deleteLink,
+    updateLink,
+    renameBoard,
+    deleteBoard,
+    openInBrowser,
+    showToast
+  } = useStore()
+
+  const rf = useReactFlow()
+  const canvasWrapRef = useRef<HTMLDivElement>(null)
+  const fileRef = useRef<HTMLInputElement>(null)
+
   const [itemMap, setItemMap] = useState<Record<number, ItemRow>>({})
-  const [pan, setPan] = useState({ x: 0, y: 0 })
-  const [zoom, setZoom] = useState(1)
+  const [tool, setTool] = useState<'select' | 'pan'>('select')
+  const [spacePan, setSpacePan] = useState(false)
+  const [drawer, setDrawer] = useState<BoardDrawerMode>(null)
+  const [showMiniMap, setShowMiniMap] = useState(false)
+  const [zoomPct, setZoomPct] = useState(100)
+  const [zoomMenuOpen, setZoomMenuOpen] = useState(false)
+
+  // 选中态（由 XYFlow 单向通知，绝不反向触发 useEffect 重建全部节点）
+  const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set())
+  const selectedEdgeLinkIdsRef = useRef<number[]>([])
+  const pendingSelectIdsRef = useRef<Set<string> | null>(null)
+  const [hoveredNodeId, setHoveredNodeId] = useState<number | null>(null)
+  const [hoveredEdgeId, setHoveredEdgeId] = useState<string | null>(null)
+  const [dropGroupId, setDropGroupId] = useState<number | null>(null)
+  const [autoFocusCardId, setAutoFocusCardId] = useState<number | null>(null)
+
+  // 拖拽状态全部放进 Ref：60fps 零多余 React 重渲染
+  const draggingIdsRef = useRef<Set<string>>(new Set())
+  const dragStartRef = useRef<{
+    cards: Card[]
+    groupOrigin?: { id: number; x: number; y: number; members: Array<{ id: number; x: number; y: number }> }
+  } | null>(null)
+
+  // 弹窗与浮层
   const [editingId, setEditingId] = useState<number | null>(null)
-  const [linking, setLinking] = useState<number | null>(null)
-  const [linkCursor, setLinkCursor] = useState<{ x: number; y: number } | null>(null)
-  const [hoveredId, setHoveredId] = useState<number | null>(null)
+  const [editingBoardName, setEditingBoardName] = useState(false)
+  const [boardNameDraft, setBoardNameDraft] = useState('')
+  const [lightbox, setLightbox] = useState<string | null>(null)
   const [pickerOpen, setPickerOpen] = useState(false)
   const [pickerItems, setPickerItems] = useState<ItemRow[]>([])
   const [pickerQ, setPickerQ] = useState('')
-  const [editingName, setEditingName] = useState(false)
-  const [nameDraft, setNameDraft] = useState('')
-  const [editingLinkId, setEditingLinkId] = useState<number | null>(null)
-  const [linkLabelDraft, setLinkLabelDraft] = useState('')
+  const [connectMenu, setConnectMenu] = useState<ConnectMenuState | null>(null)
 
-  // 选中状态：单选 / 多选 / 框选
-  const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set())
-  const [selectBox, setSelectBox] = useState<{ x: number; y: number; w: number; h: number } | null>(null)
-  // 框选 ref 镜像，避免 endDrag 中 stale 闭包
-  const selectBoxRef = useRef<{ x: number; y: number; w: number; h: number } | null>(null)
-  // 剪贴板：复制的卡片数据
+  const pendingCreateRef = useRef<{
+    kind: CardKind
+    flowX: number
+    flowY: number
+    connect?: { fromCardId: number; direction: 'source' | 'target' }
+  } | null>(null)
+
+  // 撤销 / 重做栈 & 剪贴板
+  const undoStack = useRef<UndoSnapshot[]>([])
+  const redoStack = useRef<UndoSnapshot[]>([])
   const clipboardRef = useRef<Card[]>([])
-  // 撤销/重做栈
-  interface UndoAction {
-    type: 'delete' | 'move'
-    cards: Card[]                  // 删除：被删的卡片快照；移动：旧坐标
-    links?: BoardLink[]            // 删除时附带的连线
+  const [undoCount, setUndoCount] = useState(0)
+  const [redoCount, setRedoCount] = useState(0)
+
+  const syncUndoCounts = () => {
+    setUndoCount(undoStack.current.length)
+    setRedoCount(redoStack.current.length)
   }
-  const undoStack = useRef<UndoAction[]>([])
-  const redoStack = useRef<UndoAction[]>([])
 
-  // 拖拽期间的本地覆盖位置（rAF 节流，松手才提交一次，避免每帧全画布重渲染 #3）
-  const [localPos, setLocalPos] = useState<Record<number, { x: number; y: number }>>({})
-  const rafRef = useRef<number | null>(null)
-  const dragRef = useRef<{ mode: 'pan' | 'node' | 'select' | null; id?: number; sx: number; sy: number; ox: number; oy: number; moved: boolean }>(
-    { mode: null, sx: 0, sy: 0, ox: 0, oy: 0, moved: false }
-  )
-  const linkRef = useRef<{ fromId: number } | null>(null)
-  const canvasRef = useRef<HTMLDivElement>(null)
-  const fileRef = useRef<HTMLInputElement>(null)
-  const pendingKind = useRef<CardKind | null>(null)
-  // 卡片实际渲染高度（DOM 测量）—— card.h 字段是 140 默认值不可靠，长卡片会超出
-  // 用 ref + 手动触发 tick，避免在 ref 回调中 setState 引发的无限渲染
-  const cardHeightsRef = useRef<Record<number, number>>({})
-  const [, heightTick] = useState(0)
+  const pushUndo = (snap: UndoSnapshot) => {
+    undoStack.current.push(snap)
+    if (undoStack.current.length > 40) undoStack.current.shift()
+    redoStack.current = []
+    syncUndoCounts()
+  }
 
+  // XYFlow 原生受控节点表（唯一数据源，保留 measured 与 selected）
+  const [rfNodes, setRfNodes, onNodesChange] = useNodesState<Node<BoardNodeData>>([])
+
+  /** 一次性程序化选中指定节点（兼容刚新建尚未同步进 rfNodes 的节点，0 循环） */
+  const selectOnly = useCallback((ids: number[]) => {
+    const idStrSet = new Set(ids.map(String))
+    pendingSelectIdsRef.current = idStrSet
+    setRfNodes((prev) => prev.map((n) => (
+      n.selected === idStrSet.has(n.id) ? n : { ...n, selected: idStrSet.has(n.id) }
+    )))
+    setSelectedIds(new Set(ids))
+  }, [setRfNodes])
+
+  // 加载资料库条目映射
   useEffect(() => {
-    window.capybara.invoke('items:list', 'all', '').then((r) => {
+    void window.capybara.invoke('items:list', 'all', '').then((r) => {
       const map: Record<number, ItemRow> = {}
-      for (const it of r as ItemRow[]) map[it.id] = it
+      for (const it of (r as ItemRow[]) || []) map[it.id] = it
       setItemMap(map)
     })
+  }, [activeBoardId])
+
+  // 切换白板时重置局部状态并自适应视野
+  useEffect(() => {
+    setSelectedIds(new Set())
+    setConnectMenu(null)
+    setAutoFocusCardId(null)
+    undoStack.current = []
+    redoStack.current = []
+    syncUndoCounts()
+    const t = setTimeout(() => {
+      try { rf.fitView({ padding: 0.16, duration: 220, maxZoom: 1.05 }) } catch { /* ignore */ }
+    }, 80)
+    return () => clearTimeout(t)
+  }, [activeBoardId, rf])
+
+  const board = boards.find((b) => b.id === activeBoardId)
+
+  const getViewportCenter = useCallback(() => {
+    const rect = canvasWrapRef.current?.getBoundingClientRect()
+    if (!rect) return { x: 240, y: 180 }
+    return rf.screenToFlowPosition({ x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 })
+  }, [rf])
+
+  const openItemInReader = useCallback((itemId: number) => {
+    const st = useStore.getState()
+    st.setScreen('library')
+    st.select(itemId)
   }, [])
 
-  const posOf = (c: Card) => localPos[c.id] ?? { x: c.x, y: c.y }
-
-  const onWheel = (e: React.WheelEvent) => {
-    e.preventDefault()
-    setZoom((z) => Math.min(2.5, Math.max(0.3, z * (e.deltaY > 0 ? 0.9 : 1.1))))
-  }
-
-  const startPan = (e: React.PointerEvent) => {
-    const t = e.target as HTMLElement
-    if (t.closest(NO_PAN)) return        // 关键修复：UI 控件上的按下不触发平移，也不吞点击
-    if (linkRef.current) return
-    if (t.closest('.board-card')) return // 卡片拖动单独处理
-    // 按住功能键时启动框选模式
-    if (e.shiftKey) {
-      const rect = canvasRef.current!.getBoundingClientRect()
-      const sx = (e.clientX - rect.left - pan.x) / zoom
-      const sy = (e.clientY - rect.top - pan.y) / zoom
-      dragRef.current = { mode: 'select', sx: e.clientX, sy: e.clientY, ox: sx, oy: sy, moved: false }
-      setSelectBox({ x: sx, y: sy, w: 0, h: 0 })
-      ;(e.currentTarget as HTMLElement).setPointerCapture(e.pointerId)
-      return
-    }
-    // 点击空白处取消选中
-    setSelectedIds(new Set())
-    dragRef.current = { mode: 'pan', sx: e.clientX, sy: e.clientY, ox: pan.x, oy: pan.y, moved: false }
-    ;(e.currentTarget as HTMLElement).setPointerCapture(e.pointerId)
-  }
-  const onMove = (e: React.PointerEvent) => {
-    if (linkRef.current) {
-      const rect = canvasRef.current!.getBoundingClientRect()
-      setLinkCursor({ x: (e.clientX - rect.left - pan.x) / zoom, y: (e.clientY - rect.top - pan.y) / zoom })
-      return
-    }
-    const d = dragRef.current
-    if (d.mode === 'pan') setPan({ x: d.ox + (e.clientX - d.sx), y: d.oy + (e.clientY - d.sy) })
-    else if (d.mode === 'select') {
-      const rect = canvasRef.current!.getBoundingClientRect()
-      const cx = (e.clientX - rect.left - pan.x) / zoom
-      const cy = (e.clientY - rect.top - pan.y) / zoom
-      const x = Math.min(d.ox, cx), y = Math.min(d.oy, cy)
-      const w = Math.abs(cx - d.ox), h = Math.abs(cy - d.oy)
-      const box = { x, y, w, h }
-      selectBoxRef.current = box
-      setSelectBox(box)
-    }
-    else if (d.mode === 'node' && d.id != null) {
-      d.moved = true
-      const nx = d.ox + (e.clientX - d.sx) / zoom
-      const ny = d.oy + (e.clientY - d.sy) / zoom
-      if (rafRef.current) cancelAnimationFrame(rafRef.current)
-      const id = d.id
-      rafRef.current = requestAnimationFrame(() => setLocalPos((prev) => ({ ...prev, [id]: { x: nx, y: ny } })))
-    }
-  }
-  const endDrag = async (e: React.PointerEvent) => {
-    if (linkRef.current) {
-      const from = linkRef.current.fromId
-      linkRef.current = null
-      setLinking(null); setLinkCursor(null)
-      const el = document.elementFromPoint(e.clientX, e.clientY)?.closest('.board-card') as HTMLElement | null
-      const toId = el?.getAttribute('data-card-id')
-      if (toId && Number(toId) !== from) { void addLink(from, Number(toId)); showToast('已建立连线') }
-      return
-    }
-    const d = dragRef.current
-    if (d.mode === 'node' && d.id != null && d.moved) {
-      const p = localPos[d.id]
-      // 先重置 dragRef，避免 onMove 在 await 期间继续写入 localPos
-      dragRef.current = { mode: null, sx: 0, sy: 0, ox: 0, oy: 0, moved: false }
-      if (p) {
-        // 等 store 乐观更新完成后再清 localPos，否则 cards 尚未更新就删覆盖 → 闪回起点
-        await moveCard(d.id, p.x, p.y)
-      }
-      setLocalPos((prev) => { const n = { ...prev }; delete n[d.id!]; return n })
-      return
-    }
-    // 框选结束：计算选中的卡片（用 ref 避免 stale 闭包）
-    if (d.mode === 'select' && selectBoxRef.current) {
-      const box = selectBoxRef.current
-      const hit = cards.filter((c) => {
-        const p = posOf(c)
-        const h = cardHeightsRef.current[c.id] || c.h
-        return p.x < box.x + box.w && p.x + c.w > box.x && p.y < box.y + box.h && p.y + h > box.y
-      })
-      setSelectedIds(new Set(hit.map((c) => c.id)))
-      setSelectBox(null)
-      selectBoxRef.current = null
-    }
-    dragRef.current = { mode: null, sx: 0, sy: 0, ox: 0, oy: 0, moved: false }
-  }
-
-  // ===== 连接点扩展：点击端点创建新卡片+连线 =====
-  const expandFromDot = async (fromCard: Card, side: 'top' | 'right' | 'bottom' | 'left') => {
-    const offset = 280
-    const fp = posOf(fromCard)
-    let nx = fp.x, ny = fp.y
-    if (side === 'right') nx += offset
-    else if (side === 'left') nx -= offset
-    else if (side === 'bottom') ny += offset + 60
-    else if (side === 'top') ny -= offset + 60
-    const newCard = await addCard({ kind: 'text', x: nx, y: ny, title: '', body: '' })
-    await addLink(fromCard.id, newCard.id)
-    setEditingId(newCard.id)
-    showToast('已创建新卡片并连线')
-  }
-
-  // ===== 批量对齐 =====
-  const alignSelected = (type: 'left' | 'right' | 'top' | 'bottom') => {
-    const sel = cards.filter((c) => selectedIds.has(c.id))
-    if (sel.length < 2) return
-    if (type === 'left') { const min = Math.min(...sel.map((c) => c.x)); sel.forEach((c) => void moveCard(c.id, min, c.y)) }
-    else if (type === 'right') { const max = Math.max(...sel.map((c) => c.x + c.w)); sel.forEach((c) => void moveCard(c.id, max - c.w, c.y)) }
-    else if (type === 'top') { const min = Math.min(...sel.map((c) => c.y)); sel.forEach((c) => void moveCard(c.id, c.x, min)) }
-    else if (type === 'bottom') { const max = Math.max(...sel.map((c) => c.y + (cardHeightsRef.current[c.id] || c.h))); sel.forEach((c) => void moveCard(c.id, c.x, max - (cardHeightsRef.current[c.id] || c.h))) }
-    showToast(`已${type === 'left' ? '左' : type === 'right' ? '右' : type === 'top' ? '上' : '下'}对齐`)
-  }
-  const distributeSelected = (dir: 'h' | 'v') => {
-    const sel = cards.filter((c) => selectedIds.has(c.id))
-    if (sel.length < 3) return
-    if (dir === 'h') {
-      const sorted = [...sel].sort((a, b) => a.x - b.x)
-      const totalW = sorted.reduce((s, c) => s + c.w, 0)
-      const gap = (sorted[sorted.length - 1].x + sorted[sorted.length - 1].w - sorted[0].x - totalW) / (sorted.length - 1)
-      let x = sorted[0].x
-      sorted.forEach((c) => { void moveCard(c.id, x, c.y); x += c.w + gap })
-    } else {
-      const sorted = [...sel].sort((a, b) => a.y - b.y)
-      const totalH = sorted.reduce((s, c) => s + (cardHeightsRef.current[c.id] || c.h), 0)
-      const gap = (sorted[sorted.length - 1].y + (cardHeightsRef.current[sorted[sorted.length - 1].id] || sorted[sorted.length - 1].h) - sorted[0].y - totalH) / (sorted.length - 1)
-      let y = sorted[0].y
-      sorted.forEach((c) => { void moveCard(c.id, c.x, y); y += (cardHeightsRef.current[c.id] || c.h) + gap })
-    }
-    showToast('已等距分布')
-  }
-
-  // ===== 键盘交互 =====
-  // ref 镜像：避免 effect 依赖 selectedIds/cards 导致频繁重绑
-  const selectedIdsRef = useRef<Set<number>>(new Set())
-  selectedIdsRef.current = selectedIds
-  const cardsRef = useRef<Card[]>(cards)
-  cardsRef.current = cards
-  const linksRef = useRef<BoardLink[]>(links)
-  linksRef.current = links
-
-  // 撤销：执行逆操作
-  const executeUndo = (action: UndoAction) => {
-    if (action.type === 'delete') {
-      // 逆操作：重新创建被删卡片 + 连线
-      action.cards.forEach((c) => { void addCard({ kind: c.kind, x: c.x, y: c.y, w: c.w, h: c.h, title: c.title, body: c.body, payload: c.payload, item_id: c.item_id ?? undefined }) })
-      // 连线会在新卡片上重建（但 ID 会变，所以连线只能手动恢复）
-      showToast('已撤销删除')
-    } else if (action.type === 'move') {
-      // 逆操作：恢复旧坐标
-      action.cards.forEach((c) => { void moveCard(c.id, c.x, c.y) })
-      showToast('已撤销移动')
-    }
-  }
-  // 重做：重新执行操作
-  const executeRedo = (action: UndoAction) => {
-    if (action.type === 'delete') {
-      action.cards.forEach((c) => { void deleteCard(c.id) })
-      showToast('已重做删除')
-    } else if (action.type === 'move') {
-      // move 的 redo 需要新坐标——存储在 action 中
-      const newCoords = (action as UndoAction & { newCoords?: { id: number; x: number; y: number }[] }).newCoords
-      if (newCoords) newCoords.forEach((nc) => { void moveCard(nc.id, nc.x, nc.y) })
-      showToast('已重做移动')
-    }
-  }
-
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      // 编辑卡片时不拦截键盘
-      if (editingId != null || editingName || pickerOpen) return
-      const target = e.target as HTMLElement
-      if (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA') return
-
-      // ESC 取消选中
-      if (e.key === 'Escape') { setSelectedIds(new Set()); setLinking(null); return }
-      // Ctrl+A 全选
-      if ((e.metaKey || e.ctrlKey) && e.key === 'a') { e.preventDefault(); setSelectedIds(new Set(cardsRef.current.map((c) => c.id))); return }
-      // Ctrl+Z 撤销
-      if ((e.metaKey || e.ctrlKey) && e.key === 'z' && !e.shiftKey) {
-        e.preventDefault(); const action = undoStack.current.pop(); if (action) { redoStack.current.push(action); executeUndo(action) } return
-      }
-      // Ctrl+Shift+Z 重做
-      if ((e.metaKey || e.ctrlKey) && ((e.key === 'z' && e.shiftKey) || e.key === 'y')) {
-        e.preventDefault(); const action = redoStack.current.pop(); if (action) { undoStack.current.push(action); executeRedo(action) } return
-      }
-
-      const sel = selectedIdsRef.current
-      if (sel.size === 0) return
-      const ids = [...sel]
-      const curCards = cardsRef.current
-
-      // Delete/Backspace 删除
-      if (e.key === 'Delete' || e.key === 'Backspace') {
-        e.preventDefault()
-        const deleted = ids.map((id) => curCards.find((c) => c.id === id)).filter(Boolean) as Card[]
-        const deletedLinks = linksRef.current.filter((l) => ids.includes(l.from_id) || ids.includes(l.to_id))
-        undoStack.current.push({ type: 'delete', cards: deleted, links: deletedLinks })
-        ids.forEach((id) => void deleteCard(id))
-        setSelectedIds(new Set())
-        showToast(`已删除 ${ids.length} 个卡片`)
-        return
-      }
-      // Enter 打开编辑
-      if (e.key === 'Enter' && ids.length === 1) { e.preventDefault(); setEditingId(ids[0]); return }
-      // Ctrl+C 复制
-      if ((e.metaKey || e.ctrlKey) && e.key === 'c') {
-        e.preventDefault()
-        clipboardRef.current = ids.map((id) => curCards.find((c) => c.id === id)).filter(Boolean) as Card[]
-        showToast(`已复制 ${ids.length} 个卡片`)
-        return
-      }
-      // Ctrl+V 粘贴（附件卡片通过 payload.file 共享资产文件，不复制物理文件）
-      if ((e.metaKey || e.ctrlKey) && e.key === 'v') {
-        e.preventDefault()
-        const clip = clipboardRef.current
-        clip.forEach((c) => {
-          void addCard({ kind: c.kind, x: c.x + 30, y: c.y + 30, title: c.title, body: c.body, payload: c.payload, item_id: c.item_id ?? undefined })
-        })
-        showToast(`已粘贴 ${clip.length} 个卡片`)
-        return
-      }
-      // 方向键移动
-      const step = e.shiftKey ? 20 : 5
-      let dx = 0, dy = 0
-      if (e.key === 'ArrowLeft') dx = -step
-      else if (e.key === 'ArrowRight') dx = step
-      else if (e.key === 'ArrowUp') dy = -step
-      else if (e.key === 'ArrowDown') dy = step
-      if (dx !== 0 || dy !== 0) {
-        e.preventDefault()
-        const oldCoords = ids.map((id) => { const c = curCards.find((x) => x.id === id); return c ? { id, x: c.x, y: c.y } : null }).filter(Boolean) as { id: number; x: number; y: number }[]
-        const newCoords = oldCoords.map((oc) => ({ id: oc.id, x: oc.x + dx, y: oc.y + dy }))
-        undoStack.current.push({ type: 'move', cards: ids.map((id) => { const c = curCards.find((x) => x.id === id); return c! }).map((c) => ({ ...c })), ...{ newCoords } } as UndoAction)
-        newCoords.forEach((nc) => { void moveCard(nc.id, nc.x, nc.y) })
-      }
-    }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [editingId, editingName, pickerOpen])
-
-  const startNodeDrag = (e: React.PointerEvent, card: Card) => {
-    const t = e.target as HTMLElement
-    if (t.closest('a,button,input,textarea,.card-del,.card-edit,.card-link-dot')) return
-    e.stopPropagation()
-    // 选中逻辑：Shift 或 Ctrl/Cmd 多选，普通点击单选
-    if (e.shiftKey || e.metaKey || e.ctrlKey) {
-      setSelectedIds((prev) => { const n = new Set(prev); if (n.has(card.id)) n.delete(card.id); else n.add(card.id); return n })
-    } else if (!selectedIds.has(card.id)) {
-      setSelectedIds(new Set([card.id]))
-    }
-    dragRef.current = { mode: 'node', id: card.id, sx: e.clientX, sy: e.clientY, ox: card.x, oy: card.y, moved: false }
-    ;(e.currentTarget as HTMLElement).setPointerCapture(e.pointerId)
-  }
-
-  const startLink = (e: React.PointerEvent, card: Card) => {
-    e.stopPropagation()
-    linkRef.current = { fromId: card.id }
-    setLinking(card.id)
-    canvasRef.current?.setPointerCapture(e.pointerId)
-  }
-
-  const dropPos = (e: React.DragEvent) => {
-    const rect = canvasRef.current!.getBoundingClientRect()
-    return { x: (e.clientX - rect.left - pan.x) / zoom, y: (e.clientY - rect.top - pan.y) / zoom }
-  }
-  const onDrop = (e: React.DragEvent) => {
-    e.preventDefault()
-    const itemId = Number(e.dataTransfer.getData('application/x-item-id'))
-    if (itemId) { const { x, y } = dropPos(e); addRefCard(itemId, x - 120, y - 65); showToast('已放入白板'); return }
-    const files = Array.from(e.dataTransfer.files)
-    const { x, y } = dropPos(e)
-    files.forEach((f, i) => {
-      const path = window.capybara.getPathForFile(f)
-      const kind: CardKind = f.type.startsWith('image/') ? 'image'
-        : f.type.startsWith('video/') ? 'video'
-        : f.type.startsWith('audio/') ? 'video' : 'file'
-      void addCard({ kind, _sourcePath: path, title: f.name, x: x + i * 24, y: y + i * 24 })
+  /** 抓取链接 OG 富预览并更新卡片（使用真实 IPC boards:fetchLinkPreview 并保留 parentId） */
+  const fetchLinkPreview = useCallback(async (cardId: number, url: string) => {
+    const trimmed = url.trim()
+    const existing = useStore.getState().cards.find((c) => c.id === cardId)
+    const basePayload = parsePayload(existing?.payload)
+    await updateCard(cardId, {
+      title: trimmed,
+      payload: JSON.stringify({ ...basePayload, url: trimmed })
     })
-    if (files.length) showToast(`已添加 ${files.length} 个附件`)
-  }
+    try {
+      const og = await window.capybara.invoke('boards:fetchLinkPreview', trimmed) as { title?: string; desc?: string; image?: string; site?: string } | null
+      if (og && (og.title || og.image || og.desc)) {
+        const latest = useStore.getState().cards.find((c) => c.id === cardId)
+        const latestPayload = parsePayload(latest?.payload)
+        await updateCard(cardId, {
+          title: og.title || trimmed,
+          payload: JSON.stringify({
+            ...latestPayload,
+            url: trimmed,
+            previewTitle: og.title || '',
+            previewDesc: og.desc || '',
+            previewImage: og.image || '',
+            previewSite: og.site || ''
+          })
+        })
+      }
+    } catch { /* 静默保留原始链接 */ }
+  }, [updateCard])
 
-  const onPickType = (kind: CardKind) => {
-    const pos = autoPos()
-    if (kind === 'ref') { void openPicker(); return }
-    if (kind === 'image' || kind === 'video' || kind === 'file') { pendingKind.current = kind; fileRef.current?.click(); return }
-    void addCard({ kind, x: pos.x, y: pos.y, title: '', body: '' }).then((c) => setEditingId(c.id))
-  }
-  const onFileChosen = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const f = e.target.files?.[0]; e.target.value = ''
-    const kind = pendingKind.current; if (!f || !kind) return
-    const path = window.capybara.getPathForFile(f)
-    const pos = autoPos()
-    void addCard({ kind, _sourcePath: path, title: f.name, x: pos.x, y: pos.y }).then((c) => setEditingId(c.id))
-  }
+  const createLinkCardAt = useCallback(async (url: string, x: number, y: number): Promise<Card> => {
+    const trimmed = url.trim()
+    const created = await addCard({
+      kind: 'link',
+      title: trimmed,
+      body: '',
+      x: Math.round(x),
+      y: Math.round(y),
+      w: 340,
+      h: 168,
+      payload: JSON.stringify({ url: trimmed })
+    })
+    if (trimmed) void fetchLinkPreview(created.id, trimmed)
+    return created
+  }, [addCard, fetchLinkPreview])
 
-  const openPicker = async () => {
-    setPickerOpen(true)
-    const list = await window.capybara.invoke('items:list', 'all', '') as ItemRow[]
-    setPickerItems(list)
-  }
-  const pickItem = (it: ItemRow) => {
-    const pos = autoPos(); setPickerOpen(false); addRefCard(it.id, pos.x, pos.y); showToast('已引用条目')
-  }
+  const attachPendingLink = useCallback(async (newCardId: number, connect?: { fromCardId: number; direction: 'source' | 'target' }) => {
+    if (!connect) return
+    if (connect.direction === 'source') await addLink(connect.fromCardId, newCardId)
+    else await addLink(newCardId, connect.fromCardId)
+  }, [addLink])
 
-  const fit = () => { setPan({ x: 0, y: 0 }); setZoom(1) }
-  // 一键自适应：计算所有卡片的包围盒，缩放到画布可见区内，留 40px padding
-  const fitAll = () => {
-    if (cards.length === 0 || !canvasRef.current) { setPan({ x: 0, y: 0 }); setZoom(1); return }
-    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity
-    for (const c of cards) {
-      const p = posOf(c)
-      const h = cardHeightsRef.current[c.id] || c.h
-      if (p.x < minX) minX = p.x
-      if (p.y < minY) minY = p.y
-      if (p.x + c.w > maxX) maxX = p.x + c.w
-      if (p.y + h > maxY) maxY = p.y + h
+  /** 创建各类节点（无 window.prompt，创建即自动聚焦） */
+  const spawnCard = useCallback(async (
+    kind: CardKind,
+    opts?: { flowX?: number; flowY?: number; connect?: { fromCardId: number; direction: 'source' | 'target' } }
+  ) => {
+    const center = getViewportCenter()
+    const offset = (cards.length % 5) * 26
+    const x = opts?.flowX ?? (center.x - 170 + offset)
+    const y = opts?.flowY ?? (center.y - 80 + offset)
+
+    if (kind === 'text') {
+      const created = await addCard({
+        kind: 'text',
+        title: '',
+        body: '',
+        x: Math.round(x),
+        y: Math.round(y),
+        w: 340,
+        h: 156
+      })
+      await attachPendingLink(created.id, opts?.connect)
+      setAutoFocusCardId(created.id)
+      selectOnly([created.id])
+      return
     }
-    const rect = canvasRef.current.getBoundingClientRect()
-    const pad = 40
-    const availW = rect.width - pad * 2
-    const availH = rect.height - pad * 2
-    const contentW = maxX - minX
-    const contentH = maxY - minY
-    // 极少卡片时不要放太大，限制最大缩放为 1.5
-    const scale = Math.min(availW / contentW, availH / contentH, 1.5)
-    const z = Math.max(0.3, Math.min(2.5, scale))
-    // 居中：让卡片组的中心对齐画布中心
-    const cx = (minX + maxX) / 2
-    const cy = (minY + maxY) / 2
-    setZoom(z)
-    setPan({ x: rect.width / 2 - cx * z, y: rect.height / 2 - cy * z })
+
+    if (kind === 'link') {
+      const created = await addCard({
+        kind: 'link',
+        title: '',
+        body: '',
+        x: Math.round(x),
+        y: Math.round(y),
+        w: 340,
+        h: 148,
+        payload: JSON.stringify({ url: '' })
+      })
+      await attachPendingLink(created.id, opts?.connect)
+      setAutoFocusCardId(created.id)
+      selectOnly([created.id])
+      return
+    }
+
+    if (kind === 'ref') {
+      pendingCreateRef.current = { kind: 'ref', flowX: x, flowY: y, connect: opts?.connect }
+      const list = await window.capybara.invoke('items:list', 'all', '') as ItemRow[]
+      setPickerItems(list || [])
+      setPickerQ('')
+      setPickerOpen(true)
+      return
+    }
+
+    if (kind === 'image' || kind === 'video' || kind === 'file') {
+      pendingCreateRef.current = { kind, flowX: x, flowY: y, connect: opts?.connect }
+      if (fileRef.current) {
+        fileRef.current.accept = kind === 'image' ? 'image/*' : kind === 'video' ? 'video/*' : '*/*'
+        fileRef.current.value = ''
+        fileRef.current.click()
+      }
+      return
+    }
+
+    if (kind === 'group') {
+      const created = await addCard({
+        kind: 'group',
+        title: '新语义分组',
+        body: '',
+        x: Math.round(x - 50),
+        y: Math.round(y - 50),
+        w: 440,
+        h: 260,
+        payload: JSON.stringify({ collapsed: false })
+      })
+      setAutoFocusCardId(created.id)
+      selectOnly([created.id])
+    }
+  }, [addCard, attachPendingLink, cards.length, getViewportCenter, selectOnly])
+
+  const onFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0]
+    const ctx = pendingCreateRef.current
+    pendingCreateRef.current = null
+    if (!file || !ctx) return
+    const localPath = window.capybara.getPathForFile(file)
+    if (!localPath) { showToast('无法读取本地文件路径'); return }
+    const detectedKind: CardKind = file.type.startsWith('image/')
+      ? 'image'
+      : file.type.startsWith('video/')
+        ? 'video'
+        : ctx.kind
+    const created = await addCard({
+      kind: detectedKind,
+      title: file.name,
+      body: '',
+      x: Math.round(ctx.flowX),
+      y: Math.round(ctx.flowY),
+      w: 340,
+      h: detectedKind === 'file' ? 112 : 240,
+      _sourcePath: localPath
+    })
+    await attachPendingLink(created.id, ctx.connect)
+    selectOnly([created.id])
   }
-  const beginRename = () => { const b = boards.find((x) => x.id === activeBoardId); setEditingName(true); setNameDraft(b?.name ?? '') }
-  const nameRef = useRef<HTMLInputElement>(null)
+
+  const onPickRefItem = async (it: ItemRow) => {
+    const ctx = pendingCreateRef.current
+    pendingCreateRef.current = null
+    setPickerOpen(false)
+    const center = getViewportCenter()
+    const x = ctx?.flowX ?? center.x - 170
+    const y = ctx?.flowY ?? center.y - 80
+    const created = await addCard({
+      kind: 'ref',
+      item_id: it.id,
+      title: it.title,
+      body: it.summary || '',
+      x: Math.round(x),
+      y: Math.round(y),
+      w: 340,
+      h: 168,
+      payload: JSON.stringify({ url: it.url, note: it.source_name })
+    })
+    await attachPendingLink(created.id, ctx?.connect)
+    selectOnly([created.id])
+  }
+
+  const groupSelected = useCallback(async () => {
+    const members = cards.filter((c) => selectedIds.has(c.id) && c.kind !== 'group')
+    if (members.length === 0) {
+      await spawnCard('group')
+      return
+    }
+    const bounds = computeGroupBounds(members)
+    const groupCard = await addCard({
+      kind: 'group',
+      title: `分组 (${members.length})`,
+      body: '',
+      x: bounds.x,
+      y: bounds.y,
+      w: bounds.w,
+      h: bounds.h,
+      payload: JSON.stringify({ collapsed: false })
+    })
+    for (const m of members) {
+      await updateCard(m.id, { payload: patchPayload(m.payload, { parentId: groupCard.id }) })
+    }
+    setAutoFocusCardId(groupCard.id)
+    selectOnly([groupCard.id])
+    showToast(`已将 ${members.length} 个节点打包为语义分组`)
+  }, [addCard, cards, selectOnly, selectedIds, showToast, spawnCard, updateCard])
+
+  const ungroupById = useCallback(async (groupId: number) => {
+    const members = cards.filter((c) => c.kind !== 'group' && parsePayload(c.payload).parentId === groupId)
+    for (const m of members) {
+      await updateCard(m.id, { payload: patchPayload(m.payload, { parentId: null }) })
+    }
+    await deleteCard(groupId)
+    showToast('已解散分组，全部节点与连线已保留')
+  }, [cards, deleteCard, showToast, updateCard])
+
+  const ungroupSelected = useCallback(async () => {
+    const selCards = cards.filter((c) => selectedIds.has(c.id))
+    const selGroups = selCards.filter((c) => c.kind === 'group')
+    if (selGroups.length > 0) {
+      for (const g of selGroups) await ungroupById(g.id)
+      return
+    }
+    const groupedMembers = selCards.filter((c) => parsePayload(c.payload).parentId != null)
+    if (groupedMembers.length > 0) {
+      for (const m of groupedMembers) {
+        await updateCard(m.id, { payload: patchPayload(m.payload, { parentId: null }) })
+      }
+      showToast(`已将 ${groupedMembers.length} 个节点移出分组`)
+    }
+  }, [cards, selectedIds, showToast, ungroupById, updateCard])
+
+  const fitGroup = useCallback(async (groupId: number) => {
+    const members = cards.filter((c) => c.kind !== 'group' && parsePayload(c.payload).parentId === groupId)
+    if (members.length === 0) return
+    const measuredHeights: Record<number, number> = {}
+    for (const m of members) {
+      const h = rf.getNode(String(m.id))?.measured?.height
+      if (h && h > 0) measuredHeights[m.id] = Math.ceil(h)
+    }
+    const bounds = computeGroupBounds(members, measuredHeights)
+    await moveCard(groupId, bounds.x, bounds.y)
+    await updateCard(groupId, { w: bounds.w, h: bounds.h })
+  }, [cards, moveCard, rf, updateCard])
+
+  const toggleGroupCollapse = useCallback(async (groupId: number) => {
+    const g = cards.find((c) => c.id === groupId)
+    if (!g) return
+    const p = parsePayload(g.payload)
+    await updateCard(groupId, { payload: patchPayload(g.payload, { collapsed: !p.collapsed }) })
+  }, [cards, updateCard])
+
+  /** 批量原子删除多个选中节点（合并为单条 Undo 快照，⌘Z 可一次性恢复所有节点与相互连线） */
+  const deleteSelectedCards = useCallback(async (ids: number[]) => {
+    const idSet = new Set(ids)
+    const groupsToDissolve = cards.filter((c) => idSet.has(c.id) && c.kind === 'group')
+    const nodesToDelete = cards.filter((c) => idSet.has(c.id) && c.kind !== 'group')
+    for (const g of groupsToDissolve) await ungroupById(g.id)
+    if (nodesToDelete.length > 0) {
+      const delSet = new Set(nodesToDelete.map((c) => c.id))
+      const relatedLinks = links.filter((l) => delSet.has(l.from_id) || delSet.has(l.to_id))
+      pushUndo({ type: 'delete', cards: nodesToDelete, links: relatedLinks })
+      for (const l of relatedLinks) await deleteLink(l.id)
+      for (const c of nodesToDelete) await deleteCard(c.id)
+    }
+    setSelectedIds(new Set())
+  }, [cards, deleteCard, deleteLink, links, ungroupById])
+
+  const handleDeleteCard = useCallback(async (cardId: number) => {
+    await deleteSelectedCards([cardId])
+  }, [deleteSelectedCards])
+
+  const handleDuplicateCard = useCallback(async (card: Card) => {
+    const p = parsePayload(card.payload)
+    const created = await addCard({
+      kind: card.kind,
+      item_id: card.item_id,
+      title: card.title,
+      body: card.body,
+      x: Math.round(card.x + 36),
+      y: Math.round(card.y + 36),
+      w: card.w,
+      h: card.h,
+      payload: JSON.stringify({ ...p, parentId: null })
+    })
+    selectOnly([created.id])
+  }, [addCard, selectOnly])
+
+  const handleSmartLayout = useCallback(async () => {
+    const updates = computeSmartLayout(cards, links)
+    if (updates.length === 0) return
+    pushUndo({ type: 'move', cards: cards.map((c) => ({ ...c })) })
+    for (const u of updates) {
+      await moveCard(u.id, u.x, u.y)
+      if (u.w != null && u.h != null) await updateCard(u.id, { w: u.w, h: u.h })
+    }
+    setTimeout(() => {
+      try { rf.fitView({ padding: 0.16, duration: 280, maxZoom: 1.05 }) } catch { /* ignore */ }
+    }, 60)
+    showToast('已按图谱脉络智能重排画布')
+  }, [cards, links, moveCard, rf, showToast, updateCard])
+
+  const alignSelected = useCallback(async (mode: 'left' | 'top' | 'distH' | 'distV') => {
+    const sel = cards.filter((c) => selectedIds.has(c.id) && c.kind !== 'group')
+    if (sel.length < 2) return
+    pushUndo({ type: 'move', cards: sel.map((c) => ({ ...c })) })
+    if (mode === 'left') {
+      const minX = Math.min(...sel.map((c) => c.x))
+      for (const c of sel) await moveCard(c.id, minX, c.y)
+    } else if (mode === 'top') {
+      const minY = Math.min(...sel.map((c) => c.y))
+      for (const c of sel) await moveCard(c.id, c.x, minY)
+    } else if (mode === 'distH' && sel.length >= 3) {
+      const sorted = [...sel].sort((a, b) => a.x - b.x)
+      const first = sorted[0].x
+      const step = (sorted[sorted.length - 1].x - first) / (sorted.length - 1)
+      for (let i = 1; i < sorted.length - 1; i++) {
+        await moveCard(sorted[i].id, Math.round(first + step * i), sorted[i].y)
+      }
+    } else if (mode === 'distV' && sel.length >= 3) {
+      const sorted = [...sel].sort((a, b) => a.y - b.y)
+      const first = sorted[0].y
+      const step = (sorted[sorted.length - 1].y - first) / (sorted.length - 1)
+      for (let i = 1; i < sorted.length - 1; i++) {
+        await moveCard(sorted[i].id, sorted[i].x, Math.round(first + step * i))
+      }
+    }
+  }, [cards, moveCard, selectedIds])
+
+  const undo = useCallback(async () => {
+    const act = undoStack.current.pop()
+    if (!act) return
+    if (act.type === 'move') {
+      const curSnapshot = act.cards.map((old) => {
+        const cur = cards.find((c) => c.id === old.id)
+        return cur ? { ...cur } : old
+      })
+      redoStack.current.push({ type: 'move', cards: curSnapshot })
+      for (const c of act.cards) await moveCard(c.id, c.x, c.y)
+      showToast('已撤销位置移动')
+    } else if (act.type === 'delete') {
+      const restored: Card[] = []
+      const idMap = new Map<number, number>()
+      for (const c of act.cards) {
+        const nc = await addCard({
+          kind: c.kind, item_id: c.item_id, x: c.x, y: c.y, w: c.w, h: c.h,
+          title: c.title, body: c.body, payload: c.payload
+        })
+        idMap.set(c.id, nc.id)
+        restored.push(nc)
+      }
+      for (const l of act.links || []) {
+        await addLink(idMap.get(l.from_id) ?? l.from_id, idMap.get(l.to_id) ?? l.to_id, l.label)
+      }
+      redoStack.current.push({ type: 'delete', cards: restored })
+      showToast(`已恢复 ${restored.length} 个节点`)
+    }
+    syncUndoCounts()
+  }, [addCard, addLink, cards, moveCard, showToast])
+
+  const redo = useCallback(async () => {
+    const act = redoStack.current.pop()
+    if (!act) return
+    if (act.type === 'move') {
+      const curSnapshot = act.cards.map((old) => {
+        const cur = cards.find((c) => c.id === old.id)
+        return cur ? { ...cur } : old
+      })
+      undoStack.current.push({ type: 'move', cards: curSnapshot })
+      for (const c of act.cards) await moveCard(c.id, c.x, c.y)
+      showToast('已重做位置移动')
+    } else if (act.type === 'delete') {
+      undoStack.current.push({ type: 'delete', cards: act.cards })
+      for (const c of act.cards) await deleteCard(c.id)
+      showToast('已重做删除')
+    }
+    syncUndoCounts()
+  }, [cards, deleteCard, moveCard, showToast])
+
+  // 全局快捷键
   useEffect(() => {
-    if (editingName && nameRef.current) { nameRef.current.focus(); nameRef.current.select() }
-  }, [editingName])
-  const commitRename = () => { if (activeBoardId != null) void useStore.getState().renameBoard(activeBoardId, nameDraft.trim() || '未命名白板'); setEditingName(false) }
-  const openItemInReader = (itemId: number) => {
-    useStore.getState().select(itemId)
-    useStore.getState().setScreen('library')
-    setEditingId(null)
-  }
-  const beginEditLink = (lk: BoardLink) => { setEditingLinkId(lk.id); setLinkLabelDraft(lk.label || '') }
-  const commitEditLink = () => {
-    if (editingLinkId != null) { void updateLink(editingLinkId, linkLabelDraft.trim()); showToast('已更新连线说明') }
-    setEditingLinkId(null)
+    const onKeyDown = (e: KeyboardEvent) => {
+      const t = e.target as HTMLElement
+      const typing = t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable
+
+      if (e.key === 'Escape') {
+        if (lightbox) { setLightbox(null); return }
+        if (connectMenu) { setConnectMenu(null); return }
+        if (zoomMenuOpen) { setZoomMenuOpen(false); return }
+        return
+      }
+      if (typing) return
+
+      if (e.code === 'Space' && !e.repeat) { setSpacePan(true); return }
+      if (!e.metaKey && !e.ctrlKey && !e.altKey) {
+        if (e.key === 'v' || e.key === 'V') { setTool('select'); return }
+        if (e.key === 'h' || e.key === 'H') { setTool('pan'); return }
+      }
+
+      const mod = e.metaKey || e.ctrlKey
+      if (mod && e.key.toLowerCase() === 'g') {
+        e.preventDefault()
+        if (e.shiftKey) void ungroupSelected()
+        else void groupSelected()
+        return
+      }
+      if (mod && e.key.toLowerCase() === 'z') {
+        e.preventDefault()
+        if (e.shiftKey) void redo()
+        else void undo()
+        return
+      }
+      if (mod && e.key === '0') {
+        e.preventDefault()
+        rf.fitView({ padding: 0.16, duration: 240, maxZoom: 1.05 })
+        return
+      }
+      if (mod && e.key.toLowerCase() === 'c' && selectedIds.size > 0) {
+        e.preventDefault()
+        clipboardRef.current = cards.filter((c) => selectedIds.has(c.id) && c.kind !== 'group')
+        if (clipboardRef.current.length > 0) showToast(`已复制 ${clipboardRef.current.length} 个节点`)
+        return
+      }
+      if (mod && e.key.toLowerCase() === 'v' && clipboardRef.current.length > 0) {
+        e.preventDefault()
+        void (async () => {
+          const newIds: number[] = []
+          for (const c of clipboardRef.current) {
+            const p = parsePayload(c.payload)
+            const nc = await addCard({
+              kind: c.kind, item_id: c.item_id, x: c.x + 36, y: c.y + 36, w: c.w, h: c.h,
+              title: c.title, body: c.body, payload: JSON.stringify({ ...p, parentId: null })
+            })
+            newIds.push(nc.id)
+          }
+          selectOnly(newIds)
+        })()
+        return
+      }
+      if ((e.key === 'Delete' || e.key === 'Backspace') && (selectedIds.size > 0 || selectedEdgeLinkIdsRef.current.length > 0)) {
+        e.preventDefault()
+        const toDelNodes = Array.from(selectedIds)
+        const toDelEdges = [...selectedEdgeLinkIdsRef.current]
+        selectedEdgeLinkIdsRef.current = []
+        void (async () => {
+          for (const lid of toDelEdges) await deleteLink(lid)
+          if (toDelNodes.length > 0) await deleteSelectedCards(toDelNodes)
+        })()
+      }
+    }
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code === 'Space') setSpacePan(false)
+    }
+    window.addEventListener('keydown', onKeyDown)
+    window.addEventListener('keyup', onKeyUp)
+    return () => {
+      window.removeEventListener('keydown', onKeyDown)
+      window.removeEventListener('keyup', onKeyUp)
+    }
+  }, [addCard, cards, connectMenu, groupSelected, handleDeleteCard, lightbox, redo, rf, selectOnly, selectedIds, showToast, undo, ungroupSelected, zoomMenuOpen])
+
+  // 系统剪贴板粘贴：URL 自动创建富预览链接卡，普通文本自动创建笔记卡
+  useEffect(() => {
+    const onPaste = (e: ClipboardEvent) => {
+      const t = e.target as HTMLElement
+      if (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable) return
+      const text = e.clipboardData?.getData('text/plain')?.trim() || ''
+      if (!text) return
+      if (/^https?:\/\/\S+$/i.test(text)) {
+        e.preventDefault()
+        const c = getViewportCenter()
+        void createLinkCardAt(text, c.x - 170, c.y - 80)
+        showToast('已粘贴链接并抓取预览')
+      } else if (clipboardRef.current.length === 0) {
+        e.preventDefault()
+        const c = getViewportCenter()
+        void addCard({
+          kind: 'text',
+          title: '',
+          body: text,
+          x: Math.round(c.x - 170),
+          y: Math.round(c.y - 80),
+          w: 340,
+          h: 168
+        }).then((created) => {
+          selectOnly([created.id])
+          showToast('已粘贴为新笔记节点')
+        })
+      }
+    }
+    window.addEventListener('paste', onPaste)
+    return () => window.removeEventListener('paste', onPaste)
+  }, [addCard, createLinkCardAt, getViewportCenter, selectOnly, showToast])
+
+  // 拖拽文件到画布直接创建一等资产节点
+  const onCanvasDrop = async (e: React.DragEvent) => {
+    e.preventDefault()
+    const files = Array.from(e.dataTransfer.files || [])
+    if (files.length === 0) return
+    const pt = rf.screenToFlowPosition({ x: e.clientX, y: e.clientY })
+    for (let i = 0; i < files.length; i++) {
+      const f = files[i]
+      const localPath = window.capybara.getPathForFile(f)
+      if (!localPath) continue
+      const kind: CardKind = f.type.startsWith('image/') ? 'image' : f.type.startsWith('video/') ? 'video' : 'file'
+      await addCard({
+        kind,
+        title: f.name,
+        body: '',
+        x: Math.round(pt.x + i * 28),
+        y: Math.round(pt.y + i * 28),
+        w: 340,
+        h: kind === 'file' ? 112 : 240,
+        _sourcePath: localPath
+      })
+    }
+    showToast(`已导入 ${files.length} 个资产节点`)
   }
 
-  // 卡片 payload 只解析一次（性能 #20）
-  const cardsView = useMemo(() => cards.map((c) => ({ card: c, p: safeParse(c.payload) })), [cards])
-  const cardMap = useMemo(() => new Map(cardsView.map((cv) => [cv.card.id, cv])), [cardsView])
-  const center = (c: Card) => { const p = posOf(c); const h = cardHeightsRef.current[c.id] || c.h; return { x: p.x + c.w / 2, y: p.y + h / 2 } }
-  const linkMid = (a: Card, b: Card) => { const ca = center(a), cb = center(b); return { x: (ca.x + cb.x) / 2, y: (ca.y + cb.y) / 2 } }
-  /**
-   * 取连线锚点：根据两卡相对方向，取较远方向的边中点；返回边类型供曲线选切线。
-   * 使用 DOM 实测高度（card.h 字段是 140 默认值，长卡片不可靠）。
-   */
-  const edgeAnchor = (from: Card, to: Card): { x: number; y: number; side: 'top'|'right'|'bottom'|'left' } => {
-    const fp = posOf(from)
-    const tp = posOf(to)
-    const fh = cardHeightsRef.current[from.id] || from.h
-    const th = cardHeightsRef.current[to.id] || to.h
-    const fcx = fp.x + from.w / 2, fcy = fp.y + fh / 2
-    const tcx = tp.x + to.w / 2, tcy = tp.y + th / 2
-    const dx = tcx - fcx, dy = tcy - fcy
-    if (Math.abs(dx) >= Math.abs(dy)) {
-      const side = dx >= 0 ? 'right' : 'left'
-      return { x: dx >= 0 ? fp.x + from.w : fp.x, y: fcy, side }
+  // 推导可见图谱与悬停关联高亮
+  const { visibleCards, groupMemberCounts, visibleEdges } = useMemo(
+    () => deriveVisibleGraph(cards, links),
+    [cards, links]
+  )
+
+  const { relatedNodeIds, activeEdgeIds } = useMemo(() => {
+    const rNodes = new Set<number>()
+    const aEdges = new Set<string>()
+    if (hoveredNodeId != null) {
+      const sid = String(hoveredNodeId)
+      for (const e of visibleEdges) {
+        if (e.source === sid || e.target === sid) {
+          aEdges.add(e.id)
+          rNodes.add(Number(e.source))
+          rNodes.add(Number(e.target))
+        }
+      }
     }
-    const side = dy >= 0 ? 'bottom' : 'top'
-    return { x: fcx, y: dy >= 0 ? fp.y + fh : fp.y, side }
-  }
-  /** 端点切线方向：曲线从锚点出发远离卡片的方向 */
-  const tangentOut = (a: { side: 'top'|'right'|'bottom'|'left' }) => {
-    switch (a.side) {
-      case 'right': return { x: 1, y: 0 }
-      case 'left':  return { x: -1, y: 0 }
-      case 'bottom': return { x: 0, y: 1 }
-      case 'top':   return { x: 0, y: -1 }
+    if (hoveredEdgeId) {
+      const found = visibleEdges.find((e) => e.id === hoveredEdgeId)
+      if (found) {
+        aEdges.add(found.id)
+        rNodes.add(Number(found.source))
+        rNodes.add(Number(found.target))
+      }
+    }
+    return { relatedNodeIds: rNodes, activeEdgeIds: aEdges }
+  }, [hoveredNodeId, hoveredEdgeId, visibleEdges])
+
+  // 同步外部数据到 XYFlow（严格不依赖 selectedIds / localPos，彻底根治闪烁循环）
+  useEffect(() => {
+    const pendingSel = pendingSelectIdsRef.current
+    const visibleIdSet = new Set(visibleCards.map((c) => String(c.id)))
+    const applyPendingSel = Boolean(pendingSel && Array.from(pendingSel).every((id) => visibleIdSet.has(id)))
+    if (applyPendingSel) pendingSelectIdsRef.current = null
+
+    setRfNodes((prev) => {
+      const prevMap = new Map(prev.map((n) => [n.id, n]))
+      return visibleCards.map((card) => {
+        const id = String(card.id)
+        const old = prevMap.get(id)
+        const isDragging = draggingIdsRef.current.has(id)
+        const p = parsePayload(card.payload)
+        const isGroup = card.kind === 'group'
+        const collapsed = isGroup && Boolean(p.collapsed)
+        const nextW = isGroup ? (collapsed ? GROUP_COLLAPSED_W : Math.max(360, card.w || 460)) : (card.w >= 260 ? card.w : 340)
+        const nextH = isGroup ? (collapsed ? GROUP_COLLAPSED_H : Math.max(200, card.h || 260)) : undefined
+        const nextZ = isGroup ? 0 : 10
+
+        const sameStyle = old?.style
+          && old.style.width === nextW
+          && old.style.height === nextH
+          && old.style.zIndex === nextZ
+        const style: React.CSSProperties = sameStyle
+          ? old!.style!
+          : (nextH !== undefined ? { width: nextW, height: nextH, zIndex: nextZ } : { width: nextW, zIndex: nextZ })
+
+        const pos = isDragging && old ? old.position : { x: card.x, y: card.y }
+        const nextSelected = applyPendingSel ? pendingSel!.has(id) : (old?.selected ?? false)
+        const nextItem = card.item_id ? itemMap[card.item_id] : undefined
+        const nextRelated = relatedNodeIds.has(card.id)
+        const nextMembers = isGroup ? (groupMemberCounts[card.id] ?? 0) : undefined
+        const nextDrop = isGroup && dropGroupId === card.id
+        const nextAutoFocus = autoFocusCardId === card.id
+
+        if (
+          old
+          && old.type === card.kind
+          && old.position.x === pos.x
+          && old.position.y === pos.y
+          && old.selected === nextSelected
+          && sameStyle
+          && old.data.card === card
+          && old.data.item === nextItem
+          && old.data.related === nextRelated
+          && old.data.memberCount === nextMembers
+          && old.data.isDropTarget === nextDrop
+          && old.data.autoFocus === nextAutoFocus
+        ) {
+          return old
+        }
+
+        return {
+          ...old,
+          id,
+          type: card.kind,
+          position: pos,
+          selected: nextSelected,
+          style,
+          data: {
+            card,
+            item: nextItem,
+            related: nextRelated,
+            memberCount: nextMembers,
+            isDropTarget: nextDrop,
+            autoFocus: nextAutoFocus
+          }
+        }
+      })
+    })
+  }, [autoFocusCardId, dropGroupId, groupMemberCounts, itemMap, relatedNodeIds, setRfNodes, visibleCards])
+
+  const flowEdges = useMemo<Edge<BoardEdgeData>[]>(() => {
+    return visibleEdges.map((e) => ({
+      id: e.id,
+      source: e.source,
+      target: e.target,
+      type: 'scatter',
+      selectable: !e.aggregate,
+      data: {
+        linkId: e.linkId,
+        label: e.label,
+        active: activeEdgeIds.has(e.id),
+        aggregate: e.aggregate,
+        count: e.count,
+        onEditLabel: (linkId, nextLabel) => { void updateLink(linkId, nextLabel) },
+        onDeleteLink: (linkId) => { void deleteLink(linkId) }
+      }
+    }))
+  }, [activeEdgeIds, deleteLink, updateLink, visibleEdges])
+
+  const findGroupAtPoint = useCallback((cx: number, cy: number, excludeId: number): number | null => {
+    for (const g of cards) {
+      if (g.kind !== 'group' || g.id === excludeId) continue
+      const p = parsePayload(g.payload)
+      if (p.collapsed) continue
+      const sz = estimateCardSize(g)
+      if (cx >= g.x && cx <= g.x + sz.w && cy >= g.y && cy <= g.y + sz.h) return g.id
+    }
+    return null
+  }, [cards])
+
+  const onNodeDragStart: OnNodeDrag = (_ev, node, draggedNodes) => {
+    const allDragged = (draggedNodes && draggedNodes.length > 0 ? draggedNodes : [node])
+    const draggedCards: Card[] = []
+    for (const n of allDragged) {
+      draggingIdsRef.current.add(n.id)
+      const c = cards.find((x) => x.id === Number(n.id))
+      if (c) draggedCards.push({ ...c })
+    }
+    const primaryCard = cards.find((c) => c.id === Number(node.id))
+    if (allDragged.length === 1 && primaryCard?.kind === 'group') {
+      const members = cards
+        .filter((m) => m.kind !== 'group' && parsePayload(m.payload).parentId === primaryCard.id)
+        .map((m) => ({ id: m.id, x: m.x, y: m.y }))
+      for (const m of members) draggingIdsRef.current.add(String(m.id))
+      dragStartRef.current = {
+        cards: [
+          { ...primaryCard },
+          ...cards.filter((m) => members.some((x) => x.id === m.id)).map((m) => ({ ...m }))
+        ],
+        groupOrigin: { id: primaryCard.id, x: primaryCard.x, y: primaryCard.y, members }
+      }
+    } else {
+      dragStartRef.current = { cards: draggedCards }
     }
   }
 
-  if (!activeBoardId) {
-    return (
-      <section className="board-empty">
-        <div className="be-art"><Icon name="board" size={40} strokeWidth={1.4} /></div>
-        <p className="empty-title">还没有打开白板</p>
-        <p>在左侧「白板 <Icon name="plus" size={12} />」新建一个，用来把收藏条目、文本、图片、链接、文件、视频摆开组织成领域认知</p>
-        <button className="primary" onClick={() => void createBoard()}><Icon name="plus" size={15} /> 新建白板</button>
-      </section>
-    )
+  const onNodeDrag: OnNodeDrag = (_ev, node, draggedNodes) => {
+    const id = Number(node.id)
+    const nx = Math.round(node.position.x)
+    const ny = Math.round(node.position.y)
+    const go = dragStartRef.current?.groupOrigin
+    if (go && go.id === id) {
+      const dx = nx - go.x
+      const dy = ny - go.y
+      const memberMap = new Map(go.members.map((m) => [String(m.id), { x: m.x + dx, y: m.y + dy }]))
+      setRfNodes((prev) => prev.map((n) => {
+        const nextPos = memberMap.get(n.id)
+        return nextPos ? { ...n, position: nextPos } : n
+      }))
+      return
+    }
+    if ((draggedNodes?.length ?? 1) === 1) {
+      const card = cards.find((c) => c.id === id)
+      if (card && card.kind !== 'group') {
+        const sz = estimateCardSize(card)
+        const candidate = findGroupAtPoint(nx + sz.w / 2, ny + sz.h / 2, id)
+        setDropGroupId((prev) => (prev === candidate ? prev : candidate))
+      }
+    }
   }
-  const board = boards.find((b) => b.id === activeBoardId)
-  const linkingFrom = linking != null ? cardMap.get(linking)?.card : undefined
+
+  const onNodeDragStop: OnNodeDrag = async (_ev, node, draggedNodes) => {
+    const allDragged = (draggedNodes && draggedNodes.length > 0 ? draggedNodes : [node])
+    const id = Number(node.id)
+    const nx = Math.round(node.position.x)
+    const ny = Math.round(node.position.y)
+    const startSnap = dragStartRef.current
+    dragStartRef.current = null
+    draggingIdsRef.current.clear()
+    setDropGroupId(null)
+
+    const go = startSnap?.groupOrigin
+    if (go && go.id === id) {
+      const dx = nx - go.x
+      const dy = ny - go.y
+      if (dx === 0 && dy === 0) return
+      if (startSnap?.cards.length) pushUndo({ type: 'move', cards: startSnap.cards })
+      await moveCard(id, nx, ny)
+      for (const m of go.members) await moveCard(m.id, m.x + dx, m.y + dy)
+      return
+    }
+
+    // 仅当坐标确实发生变化时才记录撤销栈并落盘，避免点击节点产生空 Undo 垃圾记录
+    const movedNodes = allDragged.filter((dn) => {
+      const orig = startSnap?.cards.find((c) => c.id === Number(dn.id))
+      return !orig || Math.round(dn.position.x) !== orig.x || Math.round(dn.position.y) !== orig.y
+    })
+    if (movedNodes.length === 0) return
+    if (startSnap?.cards.length) pushUndo({ type: 'move', cards: startSnap.cards })
+
+    // 支持框选多节点批量拖拽落盘（不再丢失除主节点外的其他节点坐标）
+    for (const dn of movedNodes) {
+      const cid = Number(dn.id)
+      const px = Math.round(dn.position.x)
+      const py = Math.round(dn.position.y)
+      await moveCard(cid, px, py)
+      const card = cards.find((c) => c.id === cid)
+      if (card && card.kind !== 'group') {
+        const sz = estimateCardSize(card)
+        const targetGid = findGroupAtPoint(px + sz.w / 2, py + sz.h / 2, cid)
+        const prevGid = parsePayload(card.payload).parentId ?? null
+        if (targetGid !== prevGid) {
+          await updateCard(cid, { payload: patchPayload(card.payload, { parentId: targetGid }) })
+        }
+      }
+    }
+  }
+
+  const onConnect = useCallback((conn: Connection) => {
+    const fromId = Number(conn.source)
+    const toId = Number(conn.target)
+    if (!Number.isFinite(fromId) || !Number.isFinite(toId) || fromId === toId) return
+    // 语义分组（含折叠态）不参与直接语义连线
+    const fromCard = cards.find((c) => c.id === fromId)
+    const toCard = cards.find((c) => c.id === toId)
+    if (!fromCard || !toCard || fromCard.kind === 'group' || toCard.kind === 'group') return
+    void addLink(fromId, toId)
+  }, [addLink, cards])
+
+  const onConnectEnd: OnConnectEnd = useCallback((ev, connectionState) => {
+    if (connectionState.isValid || !connectionState.fromNode) return
+    const fromCardId = Number(connectionState.fromNode.id)
+    if (!Number.isFinite(fromCardId)) return
+    const clientX = 'clientX' in ev ? ev.clientX : ev.changedTouches?.[0]?.clientX ?? 400
+    const clientY = 'clientY' in ev ? ev.clientY : ev.changedTouches?.[0]?.clientY ?? 300
+    const pt = rf.screenToFlowPosition({ x: clientX, y: clientY })
+    const dir = connectionState.fromHandle?.type === 'target' ? 'target' : 'source'
+    setConnectMenu({
+      screenX: clientX,
+      screenY: clientY,
+      flowX: dir === 'source' ? pt.x : pt.x - 340,
+      flowY: pt.y - 60,
+      fromCardId,
+      direction: dir
+    })
+  }, [rf])
+
+  const locateCard = useCallback((cardId: number) => {
+    const c = cards.find((x) => x.id === cardId)
+    if (!c) return
+    const sz = estimateCardSize(c)
+    rf.setCenter(c.x + sz.w / 2, c.y + sz.h / 2, { zoom: 1, duration: 300 })
+    selectOnly([cardId])
+  }, [cards, rf, selectOnly])
+
+  const actions: BoardNodeActions = {
+    onUpdateCard: (id, patch) => { void updateCard(id, patch) },
+    onDeleteCard: (id) => { void handleDeleteCard(id) },
+    onDuplicateCard: (c) => { void handleDuplicateCard(c) },
+    onOpenEditor: (id) => setEditingId(id),
+    onOpenItem: openItemInReader,
+    onOpenExternal: (url) => openInBrowser(url),
+    onOpenFile: (file) => { void window.capybara.invoke('boards:openFile', file) },
+    onZoomImage: (src) => setLightbox(src),
+    onQuickAddFromHandle: (cardId, side, clientX, clientY) => {
+      const card = cards.find((c) => c.id === cardId)
+      if (!card) return
+      const sz = estimateCardSize(card)
+      setConnectMenu({
+        screenX: clientX,
+        screenY: clientY,
+        flowX: side === 'right' ? card.x + sz.w + 90 : card.x - 420,
+        flowY: card.y,
+        fromCardId: cardId,
+        direction: side === 'right' ? 'source' : 'target'
+      })
+    },
+    onFetchLinkPreview: fetchLinkPreview,
+    onFitGroup: (gid) => { void fitGroup(gid) },
+    onToggleGroupCollapse: (gid) => { void toggleGroupCollapse(gid) },
+    onUngroup: (gid) => { void ungroupById(gid) },
+    onResizeGroup: (gid, x, y, w, h) => {
+      void moveCard(gid, x, y)
+      void updateCard(gid, { w, h })
+    },
+    onClearAutoFocus: () => setAutoFocusCardId(null)
+  }
+
+  const isPanActive = tool === 'pan' || spacePan
+  const editingCard = editingId != null ? cards.find((c) => c.id === editingId) : null
+  const firstSelectedId = selectedIds.size === 1 ? Array.from(selectedIds)[0] : null
+  const canUngroup = useMemo(() => {
+    for (const id of selectedIds) {
+      const c = cards.find((x) => x.id === id)
+      if (!c) continue
+      if (c.kind === 'group' || parsePayload(c.payload).parentId != null) return true
+    }
+    return false
+  }, [cards, selectedIds])
 
   return (
-    <section className="board">
-      <input ref={fileRef} type="file" hidden onChange={onFileChosen} />
-      <div className="board-canvas" ref={canvasRef}
-        onWheel={onWheel} onPointerDown={startPan} onPointerMove={onMove} onPointerUp={endDrag} onPointerLeave={endDrag}
-        onDragOver={(e) => e.preventDefault()} onDrop={onDrop}>
-        <div className="board-layer" style={{ transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})` }}>
+    <BoardActionsProvider actions={actions}>
+      <section className="cb-board">
+        <input ref={fileRef} type="file" style={{ display: 'none' }} onChange={(e) => void onFileSelected(e)} />
 
-          {/* 连线层 */}
-          <svg className="board-edges" width="100%" height="100%">
-            <defs>
-              <marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto" markerUnits="strokeWidth">
-                <path d="M0,0 L8,3 L0,6 Z" fill="var(--accent-info)" />
-              </marker>
-            </defs>
-            {links.map((lk: BoardLink) => {
-              const a = cardMap.get(lk.from_id)?.card, b = cardMap.get(lk.to_id)?.card
-              if (!a || !b) return null
-              const sa = edgeAnchor(a, b), sb = edgeAnchor(b, a)
-              const ta = tangentOut(sa), tb = tangentOut(sb)
-              // 控制点：沿切线方向走 max(40, 距离×0.4)，让曲线自然垂直出发 / 垂直到达
-              const dist = Math.hypot(sb.x - sa.x, sb.y - sa.y)
-              const reach = Math.max(40, dist * 0.4)
-              const cp1 = { x: sa.x + ta.x * reach, y: sa.y + ta.y * reach }
-              const cp2 = { x: sb.x + tb.x * reach, y: sb.y + tb.y * reach }
-              const mid = { x: (sa.x + sb.x) / 2, y: (sa.y + sb.y) / 2 }
-              const isEditing = editingLinkId === lk.id
-              const d = `M ${sa.x} ${sa.y} C ${cp1.x} ${cp1.y}, ${cp2.x} ${cp2.y}, ${sb.x} ${sb.y}`
-              return (
-                <g key={lk.id} className="edge">
-                  {/* 连线交互优化：扩大可触发选区至连线四周整圈，高亮半透明 */}
-                  <path d={d} className="edge-hit-wide" fill="none" />
-                  <path d={d} className="edge-line" markerEnd="url(#arrow)" fill="none" />
-                  <circle className="edge-del" cx={mid.x} cy={mid.y} r={9}
-                    onClick={(e) => { e.stopPropagation(); void deleteLink(lk.id); showToast('已删除连线') }}>
-                    <title>删除连线</title>
-                  </circle>
-                  {lk.label && !isEditing && <text className="edge-label" x={mid.x} y={mid.y - 12} onClick={(e) => { e.stopPropagation(); beginEditLink(lk) }}>{lk.label}</text>}
-                </g>
-              )
-            })}
-            {linkingFrom && linkCursor && (() => {
-              // 拖拽中的临时线：从源卡片锚点（edgeAnchor 沿另一卡方向）指向光标
-              const anyOther = cardsView.find((cv) => cv.card.id !== linkingFrom.id)
-              const sa = anyOther ? edgeAnchor(linkingFrom, anyOther.card) : center(linkingFrom)
-              return <path d={`M ${sa.x} ${sa.y} L ${linkCursor.x} ${linkCursor.y}`} className="edge-temp" />
-            })()}
-          </svg>
+        <div
+          ref={canvasWrapRef}
+          className={`cb-stage ${isPanActive ? 'is-pan' : ''}`}
+          onDragOver={(e) => e.preventDefault()}
+          onDrop={(e) => void onCanvasDrop(e)}
+          onClick={() => {
+            if (connectMenu) setConnectMenu(null)
+            if (zoomMenuOpen) setZoomMenuOpen(false)
+          }}
+        >
+          <ReactFlow
+            nodes={rfNodes}
+            edges={flowEdges}
+            nodeTypes={NODE_TYPES}
+            edgeTypes={EDGE_TYPES}
+            onNodesChange={onNodesChange}
+            onNodeDragStart={onNodeDragStart}
+            onNodeDrag={onNodeDrag}
+            onNodeDragStop={onNodeDragStop}
+            onConnect={onConnect}
+            onConnectEnd={onConnectEnd}
+            onNodeMouseEnter={(_e, n) => setHoveredNodeId(Number(n.id))}
+            onNodeMouseLeave={() => setHoveredNodeId(null)}
+            onEdgeMouseEnter={(_e, edge) => setHoveredEdgeId(edge.id)}
+            onEdgeMouseLeave={() => setHoveredEdgeId(null)}
+            onSelectionChange={({ nodes, edges }) => {
+              const next = new Set(nodes.map((n) => Number(n.id)))
+              setSelectedIds((prev) => (setsEqual(prev, next) ? prev : next))
+              selectedEdgeLinkIdsRef.current = edges
+                .map((e) => (e.data as BoardEdgeData | undefined)?.linkId)
+                .filter((id): id is number => typeof id === 'number')
+            }}
+            onPaneClick={() => {
+              ;(document.activeElement as HTMLElement | null)?.blur?.()
+              if (connectMenu) setConnectMenu(null)
+              if (zoomMenuOpen) setZoomMenuOpen(false)
+            }}
+            onMoveEnd={(_e, vp) => setZoomPct(Math.round(vp.zoom * 100))}
+            panOnDrag={isPanActive ? true : [1, 2]}
+            selectionOnDrag={!isPanActive}
+            selectionMode={SelectionMode.Partial}
+            panOnScroll
+            zoomOnPinch
+            minZoom={0.25}
+            maxZoom={2.4}
+            proOptions={{ hideAttribution: true }}
+          >
+            <Background variant={BackgroundVariant.Dots} gap={22} size={1.2} color="var(--cb-grid-dot)" />
+            {showMiniMap && (
+              <MiniMap
+                className="cb-minimap"
+                pannable
+                zoomable
+                nodeColor={(n) => (n.type === 'group' ? 'var(--cb-group-bg)' : 'var(--ds-surface-300)')}
+              />
+            )}
+          </ReactFlow>
 
-          {/* 框选矩形 */}
-          {selectBox && (
-            <div className="board-select-box" style={{ left: selectBox.x, top: selectBox.y, width: selectBox.w, height: selectBox.h }} />
-          )}
-
-          {cardsView.map(({ card, p }) => {
-            const pos = posOf(card)
-            const it = card.item_id != null ? itemMap[card.item_id] : undefined
-            // 视频用 local-path:// 引用原始路径（不拷贝）；图片/文件用 board-asset://
-            const assetSrc = p.localPath ? `local-path://${p.localPath}` : (p.file ? `board-asset://${p.file}` : (p.url || ''))
-            const isSelected = selectedIds.has(card.id)
-            return (
-              <div key={card.id} data-card-id={card.id} className={`board-card kind-${card.kind} ${isSelected ? 'card-selected' : ''}`}
-                style={{ left: pos.x, top: pos.y, width: card.w }}
-                ref={(el) => {
-                  // 实测卡片渲染高度（card.h 字段是 140 默认值不可靠）
-                  // 仅在挂载时记录；不要在 cleanup 时 delete（StrictMode 每次渲染都会
-                  // 触发 cleanup→attach 循环，delete 会让 attach 误以为高度变了再触发 setState）
-                  if (!el) return
-                  const h = el.offsetHeight
-                  if (cardHeightsRef.current[card.id] !== h) {
-                    cardHeightsRef.current[card.id] = h
-                    heightTick((t) => (t + 1) & 0xffff)
+          {/* 左上角：白板标题与计数胶囊 */}
+          <div className="cb-float-tl" onPointerDown={(e) => e.stopPropagation()}>
+            {editingBoardName ? (
+              <input
+                className="cb-board-name-input"
+                autoFocus
+                value={boardNameDraft}
+                onChange={(e) => setBoardNameDraft(e.target.value)}
+                onBlur={() => {
+                  setEditingBoardName(false)
+                  if (activeBoardId != null && boardNameDraft.trim()) {
+                    void renameBoard(activeBoardId, boardNameDraft.trim())
                   }
                 }}
-                onPointerDown={(e) => startNodeDrag(e, card)} onDoubleClick={() => setEditingId(card.id)}
-                onMouseEnter={() => setHoveredId(card.id)} onMouseLeave={() => setHoveredId((prev) => prev === card.id ? null : prev)}>
-                <span className="card-edit" title="编辑" onPointerDown={(e) => e.stopPropagation()} onClick={(e) => { e.stopPropagation(); setEditingId(card.id) }}><Icon name="edit" size={13} /></span>
-                <span className="card-del" title="删除" onPointerDown={(e) => e.stopPropagation()} onClick={(e) => { e.stopPropagation(); void deleteCard(card.id) }}><Icon name="close" size={13} /></span>
-                {/* 连线手柄：四边中点，点击扩展创建新卡片；拖拽离开则连线 */}
-                {(hoveredId === card.id || isSelected || linking != null) && (
-                  <>
-                    <span className="card-link-dot card-link-top" title="点击创建新卡片"
-                      onPointerDown={(e) => startLink(e, card)}
-                      onClick={(e) => { e.stopPropagation(); if (!linkRef.current) void expandFromDot(card, 'top') }} />
-                    <span className="card-link-dot card-link-right" title="点击创建新卡片"
-                      onPointerDown={(e) => startLink(e, card)}
-                      onClick={(e) => { e.stopPropagation(); if (!linkRef.current) void expandFromDot(card, 'right') }} />
-                    <span className="card-link-dot card-link-bottom" title="点击创建新卡片"
-                      onPointerDown={(e) => startLink(e, card)}
-                      onClick={(e) => { e.stopPropagation(); if (!linkRef.current) void expandFromDot(card, 'bottom') }} />
-                    <span className="card-link-dot card-link-left" title="点击创建新卡片"
-                      onPointerDown={(e) => startLink(e, card)}
-                      onClick={(e) => { e.stopPropagation(); if (!linkRef.current) void expandFromDot(card, 'left') }} />
-                  </>
-                )}
-                {card.kind === 'ref' && (
-                  it ? (<>
-                    <p className="bc-kind"><Icon name="ref" size={12} /> 引用 · {it.source_name}</p>
-                    <p className="bc-title">{card.title || it.title}</p>
-                    <p className="bc-summary">{card.body || it.summary || '（无摘要）'}</p>
-                  </>) : <p className="bc-title">{card.title || `条目 #${card.item_id}（已删除）`}</p>
-                )}
-                {card.kind === 'text' && (
-                  <>
-                    <p className="bc-kind"><Icon name="type" size={12} /> 文本</p>
-                    {card.title && <p className="bc-title">{card.title}</p>}
-                    <p className="bc-summary">{card.body || '（空）'}</p>
-                  </>
-                )}
-                {card.kind === 'link' && p.url && (p.previewTitle || p.previewImage) && (
-                  <>
-                    <p className="bc-kind"><Icon name="link" size={12} /> 链接</p>
-                    <a className="link-card" href={p.url} target="_blank" rel="noreferrer" onClick={(e) => e.stopPropagation()}>
-                      {p.previewImage && <div className="link-card-cover" style={{ backgroundImage: `url(${p.previewImage})` }} />}
-                      <div className="link-card-body">
-                        <p className="link-card-title">{p.previewTitle || card.title || p.url}</p>
-                        {p.previewDesc && <p className="link-card-desc">{p.previewDesc}</p>}
-                        <span className="link-card-site">{p.previewSite || (() => { try { return new URL(p.url).hostname } catch { return '' } })()}</span>
-                      </div>
-                    </a>
-                    {card.body && <p className="bc-summary">{card.body}</p>}
-                  </>
-                )}
-                {card.kind === 'link' && p.url && !p.previewTitle && !p.previewImage && (
-                  <>
-                    <p className="bc-kind"><Icon name="link" size={12} /> 链接</p>
-                    {card.title && <p className="bc-title">{card.title}</p>}
-                    <a className="bc-link" href={p.url} target="_blank" rel="noreferrer" onClick={(e) => e.stopPropagation()}>{p.url}</a>
-                    {card.body && <p className="bc-summary">{card.body}</p>}
-                  </>
-                )}
-                {card.kind === 'image' && assetSrc && (
-                  <>
-                    <p className="bc-kind"><Icon name="image" size={12} /> 图片</p>
-                    <img className="bc-media" src={assetSrc} alt={p.name || card.title}
-                      draggable={false} />
-                    {p.name && <p className="bc-fname">{p.name}</p>}
-                  </>
-                )}
-                {card.kind === 'image' && !assetSrc && (
-                  <>
-                    <p className="bc-kind"><Icon name="image" size={12} /> 图片</p>
-                    <p className="bc-summary">（图片加载中或不可用）</p>
-                  </>
-                )}
-                {card.kind === 'video' && assetSrc && (
-                  <>
-                    <p className="bc-kind"><Icon name="video" size={12} /> 视频</p>
-                    <video className="bc-media" src={assetSrc} controls preload="metadata" />
-                  </>
-                )}
-                {card.kind === 'video' && !assetSrc && (
-                  <>
-                    <p className="bc-kind"><Icon name="video" size={12} /> 视频</p>
-                    <p className="bc-summary">（视频加载中或不可用）</p>
-                  </>
-                )}
-                {card.kind === 'file' && (
-                  <>
-                    <p className="bc-kind"><Icon name="file" size={12} /> 文件</p>
-                    <p className="bc-title">{p.name || card.title}</p>
-                    <p className="bc-fname">{fmtSize(p.size)}</p>
-                  </>
-                )}
-              </div>
-            )
-          })}
-        </div>
-
-        {/* 连线文字编辑浮层（不随缩放，定位到屏幕坐标） */}
-        {editingLinkId != null && (() => {
-          const lk = links.find((l) => l.id === editingLinkId)
-          if (!lk) return null
-          const a = cardMap.get(lk.from_id)?.card, b = cardMap.get(lk.to_id)?.card
-          if (!a || !b) return null
-          const m = linkMid(a, b)
-          return (
-            <input className="link-label-input" autoFocus
-              style={{ left: pan.x + m.x * zoom, top: pan.y + m.y * zoom }}
-              value={linkLabelDraft}
-              placeholder="连线说明（可选）"
-              onChange={(e) => setLinkLabelDraft(e.target.value)}
-              onBlur={commitEditLink}
-              onKeyDown={(e) => { if (e.key === 'Enter') commitEditLink(); if (e.key === 'Escape') setEditingLinkId(null) }} />
-          )
-        })()}
-
-      </div>
-
-      {/* 右侧悬浮 Dock 工具栏 */}
-      <div className="board-dock" onPointerDown={(e) => e.stopPropagation()}>
-        {/* 卡片创建 */}
-        <div className="dock-group">
-          {CARD_TYPES.map((t) => (
-            <button key={t.kind} className="dock-item" title={t.desc} onClick={() => onPickType(t.kind)}>
-              <Icon name={t.icon} size={18} />
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') (e.currentTarget as HTMLInputElement).blur()
+                  if (e.key === 'Escape') setEditingBoardName(false)
+                }}
+              />
+            ) : (
+              <button
+                type="button"
+                className="cb-board-title-btn"
+                onClick={() => {
+                  setBoardNameDraft(board?.name || '未命名白板')
+                  setEditingBoardName(true)
+                }}
+                title="点击重命名白板"
+              >
+                <Icon name="board" size={14} />
+                <span>{board?.name || '未命名白板'}</span>
+              </button>
+            )}
+            <span className="cb-board-stat">
+              {cards.filter((c) => c.kind !== 'group').length} 节点 · {links.length} 连线
+            </span>
+            <button
+              type="button"
+              className="cb-pill-btn"
+              title="新建空白白板"
+              onClick={() => void createBoard()}
+            >
+              <Icon name="plus" size={13} />
             </button>
-          ))}
+          </div>
+
+          {/* 右上角：智能排版 / 大纲 / Markdown / 删除 */}
+          <div className="cb-float-tr" onPointerDown={(e) => e.stopPropagation()}>
+            <button
+              type="button"
+              className="cb-pill-btn"
+              title="按图谱连线脉络自动分层排版"
+              onClick={() => void handleSmartLayout()}
+            >
+              <Icon name="sparkles" size={14} />
+              <span>智能排版</span>
+            </button>
+            <span className="cb-toolbar-sep" />
+            <button
+              type="button"
+              className={`cb-pill-btn ${drawer === 'outline' ? 'active' : ''}`}
+              title="画布大纲与节点快速定位"
+              onClick={() => setDrawer((d) => (d === 'outline' ? null : 'outline'))}
+            >
+              <Icon name="list" size={14} />
+              <span>大纲</span>
+            </button>
+            <button
+              type="button"
+              className={`cb-pill-btn ${drawer === 'markdown' ? 'active' : ''}`}
+              title="将白板编译为结构化 Markdown 预览与导出"
+              onClick={() => setDrawer((d) => (d === 'markdown' ? null : 'markdown'))}
+            >
+              <Icon name="book" size={14} />
+              <span>Markdown</span>
+            </button>
+            <span className="cb-toolbar-sep" />
+            <button
+              type="button"
+              className="cb-pill-btn danger"
+              title="删除当前白板"
+              onClick={() => {
+                if (activeBoardId == null) return
+                if (!window.confirm(`确定要删除「${board?.name || '当前白板'}」吗？此操作不可撤销。`)) return
+                void deleteBoard(activeBoardId)
+              }}
+            >
+              <Icon name="trash" size={14} />
+            </button>
+          </div>
+
+          {/* 左下角：适应画布 / 撤销 / 重做 / 小地图 */}
+          <div className="cb-float-bl" onPointerDown={(e) => e.stopPropagation()}>
+            <button
+              type="button"
+              className="cb-icon-btn"
+              title="适应全部节点 (⌘0)"
+              onClick={() => rf.fitView({ padding: 0.16, duration: 240, maxZoom: 1.05 })}
+            >
+              <Icon name="frame" size={15} />
+            </button>
+            <button
+              type="button"
+              className="cb-icon-btn"
+              disabled={undoCount === 0}
+              title="撤销 (⌘Z)"
+              onClick={() => void undo()}
+            >
+              <Icon name="undo" size={15} />
+            </button>
+            <button
+              type="button"
+              className="cb-icon-btn"
+              disabled={redoCount === 0}
+              title="重做 (⌘⇧Z)"
+              onClick={() => void redo()}
+            >
+              <Icon name="refresh" size={14} />
+            </button>
+            <button
+              type="button"
+              className={`cb-icon-btn ${showMiniMap ? 'active' : ''}`}
+              title="切换画布小地图"
+              onClick={() => setShowMiniMap((v) => !v)}
+            >
+              <Icon name="maximize" size={14} />
+            </button>
+          </div>
+
+          {/* 底部居中：核心创作与工具 Dock */}
+          <div className="cb-float-bc" onPointerDown={(e) => e.stopPropagation()}>
+            <div className="cb-dock-seg">
+              <button type="button" className={!isPanActive ? 'active' : ''} title="框选与移动 (V)" onClick={() => setTool('select')}>
+                选择
+              </button>
+              <button type="button" className={isPanActive ? 'active' : ''} title="抓手平移 (H / Space)" onClick={() => setTool('pan')}>
+                抓手
+              </button>
+            </div>
+
+            <span className="cb-toolbar-sep" />
+
+            <button type="button" className="cb-dock-btn" title="新建 Markdown 笔记节点" onClick={() => void spawnCard('text')}>
+              <Icon name="type" size={14} /> <span>笔记</span>
+            </button>
+            <button type="button" className="cb-dock-btn" title="引用资料库文章 / GitHub / X" onClick={() => void spawnCard('ref')}>
+              <Icon name="ref" size={14} /> <span>引用</span>
+            </button>
+            <button type="button" className="cb-dock-btn" title="添加网页富预览链接" onClick={() => void spawnCard('link')}>
+              <Icon name="link" size={14} /> <span>链接</span>
+            </button>
+            <button type="button" className="cb-dock-btn" title="导入图片资产" onClick={() => void spawnCard('image')}>
+              <Icon name="image" size={14} />
+            </button>
+            <button type="button" className="cb-dock-btn" title="导入视频资产" onClick={() => void spawnCard('video')}>
+              <Icon name="video" size={14} />
+            </button>
+            <button type="button" className="cb-dock-btn" title="导入本地文件资产" onClick={() => void spawnCard('file')}>
+              <Icon name="file" size={14} />
+            </button>
+
+            <span className="cb-toolbar-sep" />
+
+            <button type="button" className="cb-dock-btn" title="将选中节点打包为语义分组 (⌘G)" onClick={() => void groupSelected()}>
+              <Icon name="folder" size={14} /> <span>分组</span>
+            </button>
+            {canUngroup && (
+              <button type="button" className="cb-dock-btn" title="解散分组 / 移出分组 (⌘⇧G)" onClick={() => void ungroupSelected()}>
+                <span>解散</span>
+              </button>
+            )}
+
+            {selectedIds.size >= 2 && (
+              <>
+                <span className="cb-toolbar-sep" />
+                <button type="button" className="cb-dock-btn" title="左对齐" onClick={() => void alignSelected('left')}>
+                  <Icon name="alignLeft" size={14} />
+                </button>
+                <button type="button" className="cb-dock-btn" title="上对齐" onClick={() => void alignSelected('top')}>
+                  <Icon name="alignTop" size={14} />
+                </button>
+                {selectedIds.size >= 3 && (
+                  <>
+                    <button type="button" className="cb-dock-btn" title="水平等距分布" onClick={() => void alignSelected('distH')}>
+                      <Icon name="distributeH" size={14} />
+                    </button>
+                    <button type="button" className="cb-dock-btn" title="垂直等距分布" onClick={() => void alignSelected('distV')}>
+                      <Icon name="distributeV" size={14} />
+                    </button>
+                  </>
+                )}
+              </>
+            )}
+
+            <span className="cb-toolbar-sep" />
+
+            <div className="cb-zoom-wrap">
+              <button
+                type="button"
+                className="cb-zoom-btn"
+                onClick={(e) => { e.stopPropagation(); setZoomMenuOpen((v) => !v) }}
+                title="调整画布缩放比例"
+              >
+                {zoomPct}%
+              </button>
+              {zoomMenuOpen && (
+                <div className="cb-zoom-menu" onClick={(e) => e.stopPropagation()}>
+                  {ZOOM_PRESETS.map((z) => (
+                    <button
+                      key={z}
+                      type="button"
+                      className={Math.abs(zoomPct - z * 100) < 4 ? 'active' : ''}
+                      onClick={() => {
+                        rf.zoomTo(z, { duration: 180 })
+                        setZoomPct(Math.round(z * 100))
+                        setZoomMenuOpen(false)
+                      }}
+                    >
+                      {Math.round(z * 100)}%
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+
+          {cards.length === 0 && (
+            <div className="cb-empty-guide">
+              <p className="cb-eg-title">空白知识画布</p>
+              <p className="cb-eg-sub">点击下方工具栏新建笔记、直接拖入图片/文件，或在阅读页点击「知识脑图」一键生成</p>
+            </div>
+          )}
+
+          {connectMenu && (
+            <div
+              className="cb-connect-menu"
+              style={{
+                left: Math.min(window.innerWidth - 220, Math.max(12, connectMenu.screenX)),
+                top: Math.min(window.innerHeight - 240, Math.max(12, connectMenu.screenY))
+              }}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="cb-cm-head">
+                {connectMenu.direction === 'source' ? '连接新下游节点' : '连接新上游节点'}
+              </div>
+              {([
+                ['text', 'type', '新建笔记节点'],
+                ['ref', 'ref', '引用资料库条目'],
+                ['link', 'link', '添加网页链接'],
+                ['image', 'image', '导入图片资产'],
+                ['file', 'file', '导入本地文件']
+              ] as Array<[CardKind, 'type' | 'ref' | 'link' | 'image' | 'file', string]>).map(([k, ic, label]) => (
+                <button
+                  key={k}
+                  type="button"
+                  className="cb-cm-item"
+                  onClick={() => {
+                    const cm = connectMenu
+                    setConnectMenu(null)
+                    void spawnCard(k, {
+                      flowX: cm.flowX,
+                      flowY: cm.flowY,
+                      connect: { fromCardId: cm.fromCardId, direction: cm.direction }
+                    })
+                  }}
+                >
+                  <Icon name={ic} size={13} /> <span>{label}</span>
+                </button>
+              ))}
+            </div>
+          )}
         </div>
 
-        {/* 对齐工具（仅多选时显示） */}
-        {selectedIds.size >= 2 && (
-          <div className="dock-group">
-            <button className="dock-item" title="左对齐" onClick={() => alignSelected('left')}><Icon name="alignLeft" size={18} /></button>
-            <button className="dock-item" title="右对齐" onClick={() => alignSelected('right')}><Icon name="alignRight" size={18} /></button>
-            <button className="dock-item" title="上对齐" onClick={() => alignSelected('top')}><Icon name="alignTop" size={18} /></button>
-            <button className="dock-item" title="下对齐" onClick={() => alignSelected('bottom')}><Icon name="alignBottom" size={18} /></button>
-            <button className="dock-item" title="水平等距" onClick={() => distributeSelected('h')}><Icon name="distributeH" size={18} /></button>
-            <button className="dock-item" title="垂直等距" onClick={() => distributeSelected('v')}><Icon name="distributeV" size={18} /></button>
+        <BoardRightDrawer
+          mode={drawer}
+          boardName={board?.name || '未命名白板'}
+          cards={cards}
+          links={links}
+          itemMap={itemMap}
+          selectedCardId={firstSelectedId}
+          onClose={() => setDrawer(null)}
+          onChangeMode={(m) => setDrawer(m)}
+          onLocateCard={locateCard}
+          onToast={showToast}
+        />
+
+        {editingCard && (
+          <CardEditor
+            card={editingCard}
+            itemMap={itemMap}
+            onClose={() => setEditingId(null)}
+            onSave={(patch) => { void updateCard(editingCard.id, patch) }}
+            onDelete={() => { void handleDeleteCard(editingCard.id) }}
+            onOpenItem={openItemInReader}
+          />
+        )}
+
+        {pickerOpen && (
+          <div className="modal-mask" onClick={() => setPickerOpen(false)}>
+            <div className="modal" onClick={(e) => e.stopPropagation()}>
+              <div className="modal-title">引用资料库条目</div>
+              <input
+                className="picker-search"
+                autoFocus
+                placeholder="搜索标题 / 摘要 / 来源…"
+                value={pickerQ}
+                onChange={(e) => setPickerQ(e.target.value)}
+              />
+              <div className="picker-list">
+                {pickerItems
+                  .filter((it) => !pickerQ || (it.title + it.summary + it.source_name).toLowerCase().includes(pickerQ.toLowerCase()))
+                  .slice(0, 200)
+                  .map((it) => (
+                    <div key={it.id} className="picker-item" onClick={() => void onPickRefItem(it)}>
+                      <span className="pi-title">{it.title}</span>
+                      <span className="pi-src">{it.source_name}</span>
+                    </div>
+                  ))}
+              </div>
+              <div className="modal-foot">
+                <button onClick={() => setPickerOpen(false)}>取消</button>
+              </div>
+            </div>
           </div>
         )}
 
-        {/* 视图控制 */}
-        <div className="dock-group">
-          <button className="dock-item" title="缩小" onClick={() => setZoom((z) => Math.max(0.3, z - 0.15))}><Icon name="minus" size={18} /></button>
-          <button className="dock-item" title="放大" onClick={() => setZoom((z) => Math.min(2.5, z + 0.15))}><Icon name="plus" size={18} /></button>
-          <button className="dock-item" title="还原视图" onClick={fit}><Icon name="maximize" size={18} /></button>
-          <button className="dock-item" title="自适应全部卡片" onClick={fitAll}><Icon name="frame" size={18} /></button>
-        </div>
-
-        {/* 删除白板 */}
-        <div className="dock-group">
-          <button className="dock-item danger" title="删除白板" onClick={() => {
-            if (activeBoardId == null) return
-            if (!confirm('确定要删除「' + (board?.name ?? '白板') + '」吗？此操作不可撤销。')) return
-            void deleteBoard(activeBoardId)
-          }}><Icon name="trash" size={18} /></button>
-        </div>
-      </div>
-
-      {editingId != null && (() => {
-        const cv = cardsView.find((c) => c.card.id === editingId)
-        if (!cv) return null
-        return (
-          <CardEditor card={cv.card} itemMap={itemMap} onClose={() => setEditingId(null)}
-            onSave={(patch) => { void useStore.getState().updateCard(cv.card.id, patch) }}
-            onDelete={() => { void deleteCard(cv.card.id) }}
-            onOpenItem={openItemInReader} />
-        )
-      })()}
-
-      {pickerOpen && (
-        <div className="modal-mask" onClick={() => setPickerOpen(false)}>
-          <div className="modal" onClick={(e) => e.stopPropagation()}>
-            <div className="modal-title">引用条目</div>
-            <input className="picker-search" placeholder="搜索标题 / 摘要…" value={pickerQ} onChange={(e) => setPickerQ(e.target.value)} />
-            <div className="picker-list">
-              {pickerItems.filter((it) => !pickerQ || (it.title + it.summary).toLowerCase().includes(pickerQ.toLowerCase())).slice(0, 200).map((it) => (
-                <div key={it.id} className="picker-item" onClick={() => pickItem(it)}>
-                  <span className="pi-title">{it.title}</span>
-                  <span className="pi-src">{it.source_name}</span>
-                </div>
-              ))}
-            </div>
-            <div className="modal-foot"><button onClick={() => setPickerOpen(false)}>取消</button></div>
+        {lightbox && (
+          <div className="lightbox" onClick={() => setLightbox(null)}>
+            <img src={lightbox} alt="" onClick={(e) => e.stopPropagation()} />
+            <span className="lightbox-hint">点击任意处或按 Esc 关闭</span>
           </div>
-        </div>
-      )}
-    </section>
+        )}
+      </section>
+    </BoardActionsProvider>
+  )
+}
+
+export function BoardView() {
+  return (
+    <ReactFlowProvider>
+      <BoardCanvasInner />
+    </ReactFlowProvider>
   )
 }

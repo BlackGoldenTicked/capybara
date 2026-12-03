@@ -28,3 +28,4 @@ feeds/rss_cleaning_report.json
 
 # Electron 开发环境 userData（运行时缓存、数据库等，全自动生成）
 .capybara-userData/
+Canvas/

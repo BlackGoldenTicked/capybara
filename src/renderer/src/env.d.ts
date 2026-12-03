@@ -122,7 +122,7 @@ export interface LlmProvider {
 }
 
 /** 白板卡片：独立持久化，按 board_id 归属。kind 决定内容与可承载的附件类型。 */
-export type CardKind = 'ref' | 'text' | 'link' | 'image' | 'file' | 'video'
+export type CardKind = 'ref' | 'text' | 'link' | 'image' | 'file' | 'video' | 'group'
 export interface Card {
   id: number
   board_id: number
@@ -145,6 +145,10 @@ export interface CardPayload {
   previewDesc?: string
   previewImage?: string
   previewSite?: string
+  // Canvasight 语义分组（Group）扩展字段
+  parentId?: number | null   // 所属语义分组卡片 ID（单层归属，独立于语义连线）
+  collapsed?: boolean        // 分组是否折叠为紧凑摘要卡
+  description?: string       // 分组副标题 / 说明
 }
 
 /** 白板卡片之间的连线关系 */

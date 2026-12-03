@@ -103,7 +103,7 @@ interface State {
   renameBoard: (id: number, name: string) => Promise<void>
   deleteBoard: (id: number) => Promise<void>
   loadLinks: (boardId: number) => Promise<void>
-  addLink: (fromId: number, toId: number) => Promise<void>
+  addLink: (fromId: number, toId: number, label?: string) => Promise<void>
   deleteLink: (id: number) => Promise<void>
   updateLink: (id: number, label: string) => Promise<void>
   autoPos: () => { x: number; y: number }
@@ -400,7 +400,7 @@ export const useStore = create<State>((set, get) => ({
   },
   createBoard: async () => {
     const b = await window.capybara.invoke('boards:create', '未命名白板') as Board
-    set({ activeBoardId: b.id, cards: [], screen: 'board' })
+    set({ activeBoardId: b.id, cards: [], links: [], screen: 'board' })
     await get().loadBoards()
   },
   addRefCard: (itemId, x?, y?) => {
@@ -443,10 +443,10 @@ export const useStore = create<State>((set, get) => ({
     set({ cards: get().cards.filter((c) => c.id !== cid), links: get().links.filter((l) => l.from_id !== cid && l.to_id !== cid) })
   },
   loadLinks: async (boardId) => { set({ links: await window.capybara.invoke('boards:links', boardId) as BoardLink[] }) },
-  addLink: async (fromId, toId) => {
+  addLink: async (fromId, toId, label = '') => {
     const id = get().activeBoardId
     if (id == null) return
-    const link = await window.capybara.invoke('boards:addLink', id, fromId, toId) as BoardLink | null
+    const link = await window.capybara.invoke('boards:addLink', id, fromId, toId, label) as BoardLink | null
     if (link) set({ links: [...get().links, link] })
     else get().showToast('已存在该连线')
   },

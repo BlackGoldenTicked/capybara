@@ -27,8 +27,8 @@ export function CardEditor({ card, itemMap, onClose, onSave, onDelete, onOpenIte
   const [note, setNote] = useState(p.note ?? card.body ?? '')
   const fileRef = useRef<HTMLInputElement>(null)
 
-  // 视频用 local-path:// 引用原始路径（不拷贝）；图片/文件用 board-asset://
-  const assetSrc = p.localPath ? `local-path://${p.localPath}` : (p.file ? `board-asset://${p.file}` : (p.url || ''))
+  // 视频用 local-path:// 引用原始路径（编码以兼容空格/中文/#）；图片/文件用 board-asset://
+  const assetSrc = p.localPath ? `local-path://${encodeURIComponent(p.localPath)}` : (p.file ? `board-asset://${p.file}` : (p.url || ''))
 
   // ESC 关闭编辑器（全局键盘监听，不干扰 input/textarea 内的 ESC）
   useEffect(() => {
@@ -53,7 +53,7 @@ export function CardEditor({ card, itemMap, onClose, onSave, onDelete, onOpenIte
       } catch { /* 网络失败时静默回退普通链接 */ }
       setLinkFetching(false)
     }
-    onSave({ title, body: note, payload: JSON.stringify({ url, note, ...preview }) })
+    onSave({ title, body: note, payload: JSON.stringify({ ...p, url, note, ...preview }) })
     useStore.getState().showToast(preview.previewTitle ? '链接预览已抓取' : '链接已保存')
   }
   const saveAsset = (sourcePath?: string) => {
@@ -136,7 +136,7 @@ export function CardEditor({ card, itemMap, onClose, onSave, onDelete, onOpenIte
         <div className="modal-foot">
           <button className="danger" onClick={() => { onDelete(); onClose() }}><Icon name="trash" size={14} /> 删除卡片</button>
           <button className="primary" disabled={linkFetching} onClick={async () => {
-            if (card.kind === 'text') saveText()
+            if (card.kind === 'text' || card.kind === 'ref') saveText()
             else if (card.kind === 'link') await saveLink()
             else saveAsset()
             onClose()

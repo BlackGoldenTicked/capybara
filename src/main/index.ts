@@ -673,7 +673,7 @@ function registerIpc() {
     'boards:rename': ((id: number, name: string) => renameBoard(id, name)) as never,
     'boards:openFile': ((file: string) => { void shell.openPath(path.join(getAssetsDir(), file)) }) as never,
     'boards:links': ((boardId: number) => listLinks(boardId)) as never,
-    'boards:addLink': ((boardId: number, fromId: number, toId: number) => addLink(boardId, fromId, toId)) as never,
+    'boards:addLink': ((boardId: number, fromId: number, toId: number, label = '') => addLink(boardId, fromId, toId, label)) as never,
     'boards:deleteLink': ((id: number) => deleteLink(id)) as never,
     'boards:updateLink': ((id: number, label: string) => updateLink(id, label)) as never,
 
