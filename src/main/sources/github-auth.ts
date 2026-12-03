@@ -1,12 +1,15 @@
 import { app, safeStorage } from 'electron'
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { getSetting, setSetting } from '../db'
 
 /**
  * GitHub 访问凭证与配置模块（仅支持 Personal Access Token）：
- * - Token 使用 Electron safeStorage 加密存储在 userData 下的 JSON 文件，
- *   历史明文（settings 表 github_token）读取时自动迁移并清除。
+ * - Token 使用本地 AES-256-GCM（0o600 仅当前用户可读密钥文件）加密存储在 userData 下，
+ *   避免开发/自签名构建每次重装都触发 macOS 钥匙串（Keychain）弹窗要求输入系统密码。
+ * - 历史使用 Electron safeStorage（v1）或明文（settings 表）存储的 Token，
+ *   在首次读取时自动无感迁移至 v2 本地加密格式，之后永不再访问系统钥匙串。
  * - 支持 Token 有效性校验与 API 速率额度查询。
  */
 
@@ -49,21 +52,98 @@ export function parseRateLimit(headers: Headers): GithubRateLimit | undefined {
 }
 
 /** 加密凭证文件路径 */
-function credPath(): string {
-  return path.join(app.getPath('userData'), 'github-credentials.json')
+function credPath(userDataDir?: string): string {
+  return path.join(userDataDir || app.getPath('userData'), 'github-credentials.json')
+}
+
+/** 本地 AES-256-GCM 密钥路径（0o600 仅当前用户可读） */
+function localKeyPath(): string {
+  return path.join(app.getPath('userData'), '.cred-key')
+}
+
+let cachedToken: string | null = null
+
+/** 获取或生成 32 字节本地加密密钥 */
+function getOrCreateLocalKey(): Buffer {
+  const kp = localKeyPath()
+  try {
+    const raw = fs.readFileSync(kp)
+    if (raw.length === 32) return raw
+  } catch { /* 不存在则创建 */ }
+  const key = crypto.randomBytes(32)
+  fs.mkdirSync(path.dirname(kp), { recursive: true })
+  fs.writeFileSync(kp, key, { mode: 0o600 })
+  return key
+}
+
+interface LocalCredV2 {
+  v: 2
+  iv: string
+  tag: string
+  data: string
+}
+
+function encryptLocal(plain: string): LocalCredV2 {
+  const key = getOrCreateLocalKey()
+  const iv = crypto.randomBytes(12)
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv)
+  const encrypted = Buffer.concat([cipher.update(plain, 'utf8'), cipher.final()])
+  const tag = cipher.getAuthTag()
+  return {
+    v: 2,
+    iv: iv.toString('base64'),
+    tag: tag.toString('base64'),
+    data: encrypted.toString('base64')
+  }
+}
+
+function decryptLocal(j: LocalCredV2): string {
+  const key = getOrCreateLocalKey()
+  const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(j.iv, 'base64'))
+  decipher.setAuthTag(Buffer.from(j.tag, 'base64'))
+  const plain = Buffer.concat([decipher.update(Buffer.from(j.data, 'base64')), decipher.final()])
+  return plain.toString('utf8')
+}
+
+/**
+ * 启动早期同步检测：是否仍存在需要从旧版 safeStorage（系统钥匙串）一次性迁移的凭证。
+ * 若返回 false，主进程可安全启用 use-mock-keychain，彻底消除启动时的系统密码弹窗。
+ */
+export function hasLegacySafeStorageCred(userDataDir?: string): boolean {
+  try {
+    const p = credPath(userDataDir)
+    if (!fs.existsSync(p)) return false
+    const j = JSON.parse(fs.readFileSync(p, 'utf8')) as { v?: number; token?: string }
+    return j.v !== 2 && Boolean(j.token)
+  } catch {
+    return false
+  }
 }
 
 /** 读取加密文件中的 Token，失败返回 '' */
 function readEncrypted(): string {
+  if (cachedToken !== null) return cachedToken
   try {
-    const j = JSON.parse(fs.readFileSync(credPath(), 'utf8')) as { token?: string }
-    if (!j.token || !safeStorage.isEncryptionAvailable()) return ''
-    return safeStorage.decryptString(Buffer.from(j.token, 'base64'))
-  } catch { return '' }
+    const j = JSON.parse(fs.readFileSync(credPath(), 'utf8')) as Partial<LocalCredV2> & { token?: string }
+    if (j.v === 2 && j.iv && j.tag && j.data) {
+      const plain = decryptLocal(j as LocalCredV2)
+      cachedToken = plain
+      return plain
+    }
+    // 历史 v1（safeStorage）格式：读取一次后立刻自动迁移为 v2 本地加密，后续不再访问钥匙串
+    if (j.token && safeStorage.isEncryptionAvailable()) {
+      const plain = safeStorage.decryptString(Buffer.from(j.token, 'base64'))
+      if (plain) {
+        setGithubToken(plain)
+        return plain
+      }
+    }
+  } catch { /* ignore */ }
+  return ''
 }
 
 /**
- * 读取 GitHub Token：优先加密存储；否则回退 settings 表明文并自动迁移。
+ * 读取 GitHub Token：优先本地加密存储；否则回退 settings 表明文并自动迁移。
  */
 export function getGithubToken(): string {
   const enc = readEncrypted()
@@ -76,21 +156,24 @@ export function getGithubToken(): string {
   return ''
 }
 
-/** 写入 Token（空串 = 清除）。safeStorage 不可用时降级存 settings 表。 */
+/** 写入 Token（空串 = 清除），使用本地 AES-256-GCM 加密存储（不弹窗）。 */
 export function setGithubToken(token: string): void {
   const value = token.trim()
   if (!value) {
+    cachedToken = ''
     try { fs.rmSync(credPath(), { force: true }) } catch { /* ignore */ }
     setSetting('github_token', '')
     setSetting('github_auth_login', '')
     return
   }
-  if (safeStorage.isEncryptionAvailable()) {
-    const enc = safeStorage.encryptString(value).toString('base64')
+  try {
+    const payload = encryptLocal(value)
     fs.mkdirSync(path.dirname(credPath()), { recursive: true })
-    fs.writeFileSync(credPath(), JSON.stringify({ token: enc }), { mode: 0o600 })
+    fs.writeFileSync(credPath(), JSON.stringify(payload), { mode: 0o600 })
+    cachedToken = value
     setSetting('github_token', '') // 清掉历史明文
-  } else {
+  } catch {
+    cachedToken = value
     setSetting('github_token', value)
   }
 }

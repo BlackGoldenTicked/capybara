@@ -30,7 +30,8 @@ import { startScheduler, refreshFeed, runDue, refreshAllFeeds, setSyncProgressLi
 import { syncGithubStars, githubHeaders, type GithubSyncMode } from './sources/github'
 import {
   hasGithubToken, setGithubToken, getGithubToken,
-  getGithubConfig, saveGithubConfig, verifyGithubToken
+  getGithubConfig, saveGithubConfig, verifyGithubToken,
+  hasLegacySafeStorageCred
 } from './sources/github-auth'
 import { xStatus, loginX, logoutX, importXBookmarks } from './sources/x-auth'
 import { marked } from 'marked'
@@ -77,6 +78,13 @@ if (!app.isPackaged) {
     app.commandLine.appendSwitch('no-sandbox')
     app.commandLine.appendSwitch('disable-gpu-sandbox')
   } catch { }
+}
+
+// 彻底避免 macOS 每次启动 / 覆盖重装后弹出钥匙串（Keychain）系统密码框：
+// 仅当不存在待迁移的旧版 safeStorage 凭证时启用 use-mock-keychain；
+// 若存在旧凭证，则本次启动放行一次钥匙串读取并自动迁移为本地 AES-256-GCM 加密，下次启动起永不再弹窗。
+if (process.platform === 'darwin' && !hasLegacySafeStorageCred()) {
+  app.commandLine.appendSwitch('use-mock-keychain')
 }
 
 /** 将解析出的书签列表按文件夹路径增量写入数据库（供 HTML 导入与本机浏览器导入共用） */
