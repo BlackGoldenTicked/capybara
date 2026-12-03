@@ -204,6 +204,27 @@ export interface SyncProgressState {
   lastSyncAt?: string
 }
 
+/** X（Twitter）社交卡片本地磁盘缓存元数据 */
+export interface XCardMeta {
+  tweetId: string
+  name: string
+  screenName: string
+  avatar: string
+  verified?: boolean
+  text: string
+  createdAt?: string
+  photos: string[]
+  likeCount?: number
+  replyCount?: number
+  quote?: {
+    name: string
+    screenName: string
+    text: string
+    url?: string
+  }
+  fetchedAt: number
+}
+
 interface CapybaraBridge {
   invoke(channel: string, ...args: unknown[]): Promise<unknown>
   onSourcesUpdated(cb: () => void): void

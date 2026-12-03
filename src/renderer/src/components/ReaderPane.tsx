@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useStore } from '../store'
-import type { Item } from '../env'
+import type { Item, XCardMeta } from '../env'
 import { Icon } from './icons'
 import { cleanArticleHtml, renderArticleHtml, plainTextFromHtml, buildToc, type TocHeading } from '../lib/reader'
 import { getAllReadingThemes, FOLLOW_UI_ID, getReadingThemeById } from '../lib/reading-themes'
@@ -10,7 +10,9 @@ import {
   saveArticleToBoard, saveExcerptToBoard, generateMindMapBoard
 } from '../lib/reader-kit'
 import { feedColor } from '../lib/feedColor'
+import { extractTweetId } from '../lib/tweet'
 import { TweetEmbed } from './TweetEmbed'
+import { XCard } from './XCard'
 
 /** 秒数 → "mm:ss" / "h:mm:ss" */
 function fmtDuration(sec: number): string {
@@ -60,6 +62,35 @@ export function ReaderPane() {
 
   // 划词摘录悬浮条
   const [selBar, setSelBar] = useState<SelectionBarState | null>(null)
+
+  // X 推文原生缓存卡片（彻底消除暗色模式 iframe 白边；仍保留一键切换官方嵌入的选项）
+  const [tweetMeta, setTweetMeta] = useState<XCardMeta | null>(null)
+  const [tweetMetaLoading, setTweetMetaLoading] = useState(false)
+  const [useOfficialTweetEmbed, setUseOfficialTweetEmbed] = useState(false)
+
+  useEffect(() => {
+    setTweetMeta(null)
+    setUseOfficialTweetEmbed(false)
+    if (!item || item.source_type !== 'x_bookmark') return
+    const id = extractTweetId(item.url)
+    if (!id) return
+    let cancelled = false
+    void (async () => {
+      try {
+        const cached = await window.capybara.invoke('x:getCachedCards', [id]) as Record<string, XCardMeta>
+        if (!cancelled && cached && cached[id]) {
+          setTweetMeta(cached[id])
+          return
+        }
+        setTweetMetaLoading(true)
+        const fetched = await window.capybara.invoke('x:fetchCard', id, false) as XCardMeta | null
+        if (!cancelled && fetched) setTweetMeta(fetched)
+      } finally {
+        if (!cancelled) setTweetMetaLoading(false)
+      }
+    })()
+    return () => { cancelled = true }
+  }, [item?.id, item?.source_type, item?.url])
 
   useEffect(() => {
     if (!aaOpen && !boardMenuOpen) return
@@ -610,18 +641,54 @@ export function ReaderPane() {
 
           {/* 正文渲染区 */}
           {isTweet ? (
-            <TweetEmbed
-              url={item.url}
-              theme={embedTheme}
-              hideMedia={noImg}
-              width="100%"
-              onOpenExternal={(u) => openInBrowser(u)}
-              fallback={
-                html
-                  ? <div ref={contentRef} className={contentClass} onClick={onContentClick} dangerouslySetInnerHTML={{ __html: html }} />
-                  : <div ref={contentRef} className={`${contentClass} plain`} onClick={onContentClick}>{plainTextFromHtml(item.content_text || item.summary) || '（无正文快照）'}</div>
-              }
-            />
+            <div className="reader-x-wrap">
+              {!useOfficialTweetEmbed ? (
+                <>
+                  <XCard
+                    item={item}
+                    meta={tweetMeta}
+                    variant="reader"
+                    refreshing={tweetMetaLoading}
+                    onOpenExternal={(u, orig) => openInBrowser(u, orig)}
+                    onZoomImage={(src) => setLightbox(src)}
+                    onRefreshMeta={async () => {
+                      const id = extractTweetId(item.url)
+                      if (!id) return
+                      setTweetMetaLoading(true)
+                      try {
+                        const fresh = await window.capybara.invoke('x:fetchCard', id, true) as XCardMeta | null
+                        if (fresh) { setTweetMeta(fresh); showToast('已刷新推文缓存') }
+                      } finally { setTweetMetaLoading(false) }
+                    }}
+                  />
+                  <div className="reader-x-switch">
+                    <button type="button" onClick={() => setUseOfficialTweetEmbed(true)}>
+                      切换到 X 官方嵌入视图
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <TweetEmbed
+                    url={item.url}
+                    theme={embedTheme}
+                    hideMedia={noImg}
+                    width="100%"
+                    onOpenExternal={(u) => openInBrowser(u)}
+                    fallback={
+                      html
+                        ? <div ref={contentRef} className={contentClass} onClick={onContentClick} dangerouslySetInnerHTML={{ __html: html }} />
+                        : <div ref={contentRef} className={`${contentClass} plain`} onClick={onContentClick}>{plainTextFromHtml(item.content_text || item.summary) || '（无正文快照）'}</div>
+                    }
+                  />
+                  <div className="reader-x-switch">
+                    <button type="button" onClick={() => setUseOfficialTweetEmbed(false)}>
+                      返回原生缓存卡片视图
+                    </button>
+                  </div>
+                </>
+              )}
+            </div>
           ) : item.kind === 'podcast' ? (
             <div className="media-podcast">
               {item.media_url ? (

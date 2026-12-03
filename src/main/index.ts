@@ -24,6 +24,7 @@ import {
 import { LLM_PROVIDERS, getLlmConfig, isLlmConfigured, askLlm, askLlmJson } from './lib/llm'
 import { parseBookmarkHtml, groupByFolderPath, type ParsedBookmark } from './lib/bookmark-parser'
 import { detectSystemBrowserProfiles, parseChromiumBookmarks } from './lib/browser-bookmarks'
+import { getCachedXCards, fetchAndCacheXCard } from './lib/x-card-cache'
 import { startIngestServer } from './ingest'
 import { startScheduler, refreshFeed, runDue, refreshAllFeeds, setSyncProgressListener } from './sources/scheduler'
 import { syncGithubStars, githubHeaders, type GithubSyncMode } from './sources/github'
@@ -858,6 +859,9 @@ function registerIpc() {
       return { added, total: tweets.length }
     }) as never,
 
+    // ===== X（Twitter）社交卡片本地缓存：批量读取缓存 & 按需补全详情 =====
+    'x:getCachedCards': ((tweetIds: string[]) => getCachedXCards(Array.isArray(tweetIds) ? tweetIds : [])) as never,
+    'x:fetchCard': (async (tweetId: string, force?: boolean) => fetchAndCacheXCard(tweetId, Boolean(force))) as never,
     // ===== X（Twitter）书签：内置窗口登录 → 会话内抓取书签（免付费 API） =====
     'x:status': (async () => xStatus()) as never,
     'x:login': (async () =>

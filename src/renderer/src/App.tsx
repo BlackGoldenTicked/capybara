@@ -8,6 +8,7 @@ import { CommandSearch } from './components/CommandSearch'
 import { BoardView } from './components/BoardView'
 import { SettingsView } from './components/SettingsView'
 import { BookmarkView } from './components/BookmarkView'
+import { XCanvasView } from './components/XCanvasView'
 import { Icon } from './components/icons'
 import { pressBtn } from './lib/press'
 import { playSound, primeAudio } from './lib/sound'
@@ -31,7 +32,7 @@ type DividerWhich = 'side' | 'list'
 interface DragState { which: DividerWhich; startX: number; startW: number }
 
 export default function App() {
-  const { screen, load, loadFeeds, loadBoards, moveSelection, setStatus, selectedId, items, itemsLoading, syncState, setSyncState, ghSyncing, feeds, openSettings, setQuickAddOpen, setCmdkOpen, toast: toastMsg, toastAction, developerMode, zenMode, toggleZenMode, exitZenMode, settingsOpen, closeSettings, refreshAll } = useStore()
+  const { screen, activeSourceType, load, loadFeeds, loadBoards, moveSelection, setStatus, selectedId, items, itemsLoading, syncState, setSyncState, ghSyncing, feeds, openSettings, setQuickAddOpen, setCmdkOpen, toast: toastMsg, toastAction, developerMode, zenMode, toggleZenMode, exitZenMode, settingsOpen, closeSettings, refreshAll } = useStore()
   const dragRef = useRef<DragState | null>(null)
 
   const [sideW, setSideW] = useState(216)
@@ -272,7 +273,10 @@ export default function App() {
         {!isZen && <div className="divider v" onPointerDown={onDividerDown('side')} onPointerMove={onDividerMove} onPointerUp={onDividerUp} />}
         <div className="content">
           <ErrorBoundary>
-            {screen === 'library' && (
+            {screen === 'library' && activeSourceType === 'x_bookmark' && (
+              <XCanvasView />
+            )}
+            {screen === 'library' && activeSourceType !== 'x_bookmark' && (
               <>
                 {!isZen && <div className="list-pane" style={{ width: listW }}>
                   <ItemList />

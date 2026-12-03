@@ -21,7 +21,7 @@ const validChannels = [
   'boards:links', 'boards:addLink', 'boards:deleteLink', 'boards:updateLink', 'boards:fetchLinkPreview',
   'github:config', 'github:saveConfig', 'github:verifyToken', 'github:clearStars',
   'github:fetchStars', 'github:fetchReadme', 'github:tokenStatus', 'github:setToken', 'twitter:importBookmarks', 'items:sourceCounts',
-  'x:status', 'x:login', 'x:logout', 'x:importBookmarks',
+  'x:status', 'x:login', 'x:logout', 'x:importBookmarks', 'x:getCachedCards', 'x:fetchCard',
   'feeds:importOpml',
   'feeds:listPage', 'feeds:count', 'feeds:validate',
   'discover:roles', 'discover:tags', 'discover:feeds', 'discover:add',

@@ -3,6 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="light dark" />
   <!--
     独立 embed 宿主页：只负责加载 X 官方 widgets.js 并渲染 Embedded Post。
     运行在 sandbox iframe（opaque origin）内，自带 CSP，X 的脚本不进入应用主渲染进程。
@@ -12,7 +13,7 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' https://platform.twitter.com https://platform.x.com; frame-src https://platform.twitter.com https://platform.x.com https://*.twitter.com https://*.x.com; connect-src https://platform.twitter.com https://*.twitter.com https://*.twimg.com https://*.x.com; img-src https: data: blob:; style-src 'unsafe-inline' https://platform.twitter.com https://*.twitter.com; font-src https://platform.twitter.com https://*.twitter.com data:; media-src https: blob:;" />
   <title>X Embed</title>
   <style>
-    html, body { margin: 0; padding: 0; background: transparent; }
+    html, body { margin: 0; padding: 0; background: transparent; color-scheme: light dark; }
     body { display: flex; justify-content: center; }
     #tweet { width: 100%; max-width: 620px; }
     #tweet iframe { margin: 0 auto; }
@@ -27,6 +28,7 @@
       var params = new URLSearchParams(location.search);
       var id = (params.get('id') || '').trim();
       var theme = params.get('theme') === 'dark' ? 'dark' : 'light';
+      document.documentElement.style.colorScheme = theme;
       var hideThread = params.get('hideThread') === '1';
       var hideMedia = params.get('hideMedia') === '1';
       var dnt = params.get('dnt') !== '0';
