@@ -4,6 +4,7 @@ import fs from 'node:fs'
 import { app } from 'electron'
 import { decodeHtmlEntities, htmlToSnippet } from './lib/html'
 import { DISCOVER_ROLES, DISCOVER_SOURCES, ROLE_SOURCE_MAP } from './discover/data'
+import type { BoardLayoutChange } from '../shared/board-layout'
 
 export type ItemStatus = 'inbox' | 'later' | 'favorite' | 'archived'
 export type SourceType = 'rss' | 'x' | 'wechat' | 'tophub' | 'github' | 'x_bookmark' | 'manual'
@@ -1098,9 +1099,38 @@ export function moveCard(id: number, x: number, y: number) {
   db.prepare('UPDATE board_cards SET x = ?, y = ? WHERE id = ?').run(x, y, id)
 }
 
+export function applyBoardLayout(boardId: number, changes: BoardLayoutChange[]): StoredCard[] {
+  const update = db.prepare(`
+    UPDATE board_cards
+    SET x = ?, y = ?, w = COALESCE(?, w), h = COALESCE(?, h),
+        payload = CASE WHEN ? THEN json_set(
+          CASE WHEN json_valid(payload) THEN
+            CASE WHEN json_type(payload) = 'object' THEN payload ELSE '{}' END
+          ELSE '{}' END,
+          '$.parentId', ?
+        ) ELSE payload END
+    WHERE board_id = ? AND id = ?
+    RETURNING *
+  `)
+  db.exec('BEGIN')
+  try {
+    const cards = changes.map(({ id, x, y, w, h, parentId }) => {
+      const card = update.get(x, y, w ?? null, h ?? null, Number(parentId !== undefined), parentId ?? null, boardId, id)
+      if (!card) throw new Error('Board card no longer exists')
+      return card as unknown as StoredCard
+    })
+    db.exec('COMMIT')
+    return cards
+  } catch (error) {
+    db.exec('ROLLBACK')
+    throw error
+  }
+}
+
 export function deleteCard(id: number) {
   const cur = getCard(id)
   if (cur) removeAsset(cur.payload)
+  db.prepare('DELETE FROM board_links WHERE from_id = ? OR to_id = ?').run(id, id)
   db.prepare('DELETE FROM board_cards WHERE id = ?').run(id)
 }
 

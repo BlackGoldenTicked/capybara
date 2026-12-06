@@ -6,6 +6,7 @@ import { setSoundEnabled as audioSetEnabled, setSoundVolume as audioSetVolume, p
 import { setIconTheme as applyIconTheme, getIconThemeId } from './lib/icon-themes'
 import { setSoundTheme as applySoundTheme, getSoundThemeId } from './lib/sound-themes'
 import { isKnownMenuPalette } from './lib/menu-palettes'
+import type { BoardLayoutChange } from '../../shared/board-layout'
 
 /** 设置页标签（含新增的「快捷键」）。 */
 export type SettingsTab = 'appearance' | 'rss' | 'github' | 'twitter' | 'bookmarks' | 'actions' | 'shortcuts' | 'data' | 'diag' | 'thanks' | 'ai'
@@ -99,6 +100,7 @@ interface State {
   addCard: (partial: Partial<Card> & { _sourcePath?: string }) => Promise<Card>
   updateCard: (id: number, patch: Partial<Card> & { _sourcePath?: string }) => Promise<void>
   moveCard: (id: number, x: number, y: number) => Promise<void>
+  applyBoardLayout: (boardId: number, changes: BoardLayoutChange[]) => Promise<void>
   deleteCard: (id: number) => Promise<void>
   renameBoard: (id: number, name: string) => Promise<void>
   deleteBoard: (id: number) => Promise<void>
@@ -437,6 +439,12 @@ export const useStore = create<State>((set, get) => ({
   moveCard: async (cid, x, y) => {
     await window.capybara.invoke('boards:moveCard', cid, x, y)
     set({ cards: get().cards.map((c) => c.id === cid ? { ...c, x, y } : c) })
+  },
+  applyBoardLayout: async (boardId, changes) => {
+    const cards = await window.capybara.invoke('boards:applyLayout', boardId, changes) as Card[]
+    if (get().activeBoardId !== boardId) return
+    const updated = new Map(cards.map((card) => [card.id, card]))
+    set({ cards: get().cards.map((card) => updated.get(card.id) ?? card) })
   },
   deleteCard: async (cid) => {
     await window.capybara.invoke('boards:deleteCard', cid)

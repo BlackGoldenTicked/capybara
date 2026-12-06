@@ -41,7 +41,7 @@ export function estimateCardSize(card: Card): { w: number; h: number } {
     if (p.collapsed) return { w: GROUP_COLLAPSED_W, h: GROUP_COLLAPSED_H }
     return { w: Math.max(360, card.w || 460), h: Math.max(200, card.h || 260) }
   }
-  const w = Math.max(260, card.w || 340)
+  const w = card.w >= 260 ? card.w : 340
   const h = Math.max(120, card.h || 168)
   return { w, h }
 }
@@ -66,11 +66,54 @@ export function computeGroupBounds(
     maxX = Math.max(maxX, m.x + sz.w)
     maxY = Math.max(maxY, m.y + mh)
   }
-  const x = Math.round(minX - GROUP_PAD_X)
-  const y = Math.round(minY - GROUP_HEADER_H - 16)
-  const w = Math.max(380, Math.round(maxX - minX + GROUP_PAD_X * 2))
-  const h = Math.max(200, Math.round(maxY - minY + GROUP_HEADER_H + 16 + GROUP_PAD_BOTTOM))
+  const x = Math.floor(minX - GROUP_PAD_X)
+  const y = Math.floor(minY - GROUP_HEADER_H - 16)
+  const w = Math.max(380, Math.ceil(maxX + GROUP_PAD_X - x))
+  const h = Math.max(200, Math.ceil(maxY + GROUP_PAD_BOTTOM - y))
   return { x, y, w, h }
+}
+
+export function arrangeGroupDrop(
+  group: Card,
+  existing: Card[],
+  incoming: Card[],
+  measuredHeights: Record<number, number>
+) {
+  const columns = Math.min(3, Math.ceil(Math.sqrt(incoming.length)))
+  const ordered = [...incoming].sort((a, b) => a.y - b.y || a.x - b.x || a.id - b.id)
+  const bounds = existing.length ? computeGroupBounds(existing, measuredHeights) : null
+  const gap = GROUP_PAD_X
+  let y = Math.ceil(group.y + GROUP_HEADER_H + 16)
+  for (const member of existing) {
+    const height = measuredHeights[member.id] || estimateCardSize(member).h
+    y = Math.max(y, Math.ceil(member.y + height + gap))
+  }
+
+  const placed: Card[] = []
+  for (let i = 0; i < ordered.length; i += columns) {
+    let x = Math.ceil(Math.min(group.x, bounds?.x ?? group.x) + GROUP_PAD_X)
+    let rowHeight = 0
+    for (const member of ordered.slice(i, i + columns)) {
+      const size = estimateCardSize(member)
+      placed.push({ ...member, x, y })
+      x += Math.ceil(size.w) + gap
+      rowHeight = Math.max(rowHeight, measuredHeights[member.id] || size.h)
+    }
+    y += Math.ceil(rowHeight) + gap
+  }
+  return placed
+}
+
+export function growGroupToFit(group: Card, members: Card[], measuredHeights: Record<number, number>) {
+  const size = estimateCardSize(group)
+  const bounds = computeGroupBounds(members, measuredHeights)
+  const x = Math.min(group.x, bounds.x)
+  const y = Math.min(group.y, bounds.y)
+  return {
+    x, y,
+    w: Math.max(group.x + size.w, bounds.x + bounds.w) - x,
+    h: Math.max(group.y + size.h, bounds.y + bounds.h) - y
+  }
 }
 
 export interface VisibleEdge {

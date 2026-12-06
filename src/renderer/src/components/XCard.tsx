@@ -46,6 +46,9 @@ function avatarColor(seed: string): string {
   return AVATAR_PALETTE[h % AVATAR_PALETTE.length]
 }
 
+const TWEET_DATE_THIS_YEAR = new Intl.DateTimeFormat('zh-CN', { month: 'short', day: 'numeric' })
+const TWEET_DATE_OTHER_YEAR = new Intl.DateTimeFormat('zh-CN', { year: 'numeric', month: 'short', day: 'numeric' })
+
 /** 格式化相对时间或简洁日期 */
 function formatTweetTime(iso?: string): string {
   if (!iso) return ''
@@ -61,10 +64,7 @@ function formatTweetTime(iso?: string): string {
     const days = Math.floor(hrs / 24)
     if (days >= 0 && days < 7) return `${days}天前`
     const sameYear = d.getFullYear() === new Date().getFullYear()
-    return d.toLocaleDateString('zh-CN', sameYear
-      ? { month: 'short', day: 'numeric' }
-      : { year: 'numeric', month: 'short', day: 'numeric' }
-    )
+    return (sameYear ? TWEET_DATE_THIS_YEAR : TWEET_DATE_OTHER_YEAR).format(d)
   } catch {
     return ''
   }

@@ -214,7 +214,7 @@ export function NoteRichEditor({
 
   return (
     <div
-      className={`cb-rich-wrap nodrag nowheel ${focused ? 'is-focused' : ''} ${isEmpty ? 'is-empty' : ''}`}
+      className={`cb-rich-wrap nodrag ${focused ? 'is-focused nowheel' : ''} ${isEmpty ? 'is-empty' : ''}`}
       onMouseDown={(e) => e.stopPropagation()}
       onClick={() => {
         if (editor && !editor.isFocused) editor.commands.focus('end')

@@ -11,7 +11,7 @@ import {
   View, ItemStatus, MediaKind,
   listFeeds, listFeedsPage, countFeeds, addFeed, addFeeds, deleteFeed, upsertItem,
   listBoards, createBoard, deleteBoard,
-  listCards, addCard, updateCard, moveCard, deleteCard, renameBoard, getAssetsDir, getImagesDir,
+  listCards, addCard, updateCard, moveCard, applyBoardLayout, deleteCard, renameBoard, getAssetsDir, getImagesDir,
   listLinks, addLink, deleteLink, updateLink,
   getSetting, setSetting, sourceCounts, getDbFile, getDb,
   setCustomDbPath, getCustomDbPath,
@@ -24,7 +24,7 @@ import {
 import { LLM_PROVIDERS, getLlmConfig, isLlmConfigured, askLlm, askLlmJson } from './lib/llm'
 import { parseBookmarkHtml, groupByFolderPath, type ParsedBookmark } from './lib/bookmark-parser'
 import { detectSystemBrowserProfiles, parseChromiumBookmarks } from './lib/browser-bookmarks'
-import { getCachedXCards, fetchAndCacheXCard } from './lib/x-card-cache'
+import { getCachedXCards, fetchAndCacheXCard, fetchAndCacheXCardsBatch, getXCacheState, markXSyncComplete, flushXCardCache } from './lib/x-card-cache'
 import { startIngestServer } from './ingest'
 import { startScheduler, refreshFeed, runDue, refreshAllFeeds, setSyncProgressListener } from './sources/scheduler'
 import { syncGithubStars, githubHeaders, type GithubSyncMode } from './sources/github'
@@ -669,6 +669,7 @@ function registerIpc() {
     'boards:addCard': ((c: never) => addCard(c as never)) as never,
     'boards:updateCard': ((id: number, patch: never, sourcePath?: string) => updateCard(id, patch as never, sourcePath)) as never,
     'boards:moveCard': ((id: number, x: number, y: number) => moveCard(id, x, y)) as never,
+    'boards:applyLayout': applyBoardLayout as never,
     'boards:deleteCard': ((id: number) => deleteCard(id)) as never,
     'boards:rename': ((id: number, name: string) => renameBoard(id, name)) as never,
     'boards:openFile': ((file: string) => { void shell.openPath(path.join(getAssetsDir(), file)) }) as never,
@@ -870,6 +871,9 @@ function registerIpc() {
     // ===== X（Twitter）社交卡片本地缓存：批量读取缓存 & 按需补全详情 =====
     'x:getCachedCards': ((tweetIds: string[]) => getCachedXCards(Array.isArray(tweetIds) ? tweetIds : [])) as never,
     'x:fetchCard': (async (tweetId: string, force?: boolean) => fetchAndCacheXCard(tweetId, Boolean(force))) as never,
+    'x:cacheState': ((tweetIds: string[]) => getXCacheState(Array.isArray(tweetIds) ? tweetIds : [])) as never,
+    'x:fetchBatch': (async (tweetIds: string[]) => fetchAndCacheXCardsBatch(Array.isArray(tweetIds) ? tweetIds : [])) as never,
+    'x:markSynced': ((total: number) => markXSyncComplete(Number(total) || 0)) as never,
     // ===== X（Twitter）书签：内置窗口登录 → 会话内抓取书签（免付费 API） =====
     'x:status': (async () => xStatus()) as never,
     'x:login': (async () =>
@@ -1089,4 +1093,4 @@ app.whenReady().then(() => {
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit() })
 
 // 退出前截断 WAL + 停止定时 checkpoint
-app.on('before-quit', () => { try { stopWalCheckpoint(); checkpoint() } catch { /* */ } })
+app.on('before-quit', () => { try { flushXCardCache() } catch { /* */ } try { stopWalCheckpoint(); checkpoint() } catch { /* */ } })

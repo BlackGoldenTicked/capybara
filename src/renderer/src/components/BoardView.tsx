@@ -25,13 +25,16 @@ import {
 import '@xyflow/react/dist/style.css'
 import { useStore } from '../store'
 import type { BoardLink, Card, CardKind, ItemRow } from '../env'
+import type { BoardLayoutChange } from '../../../shared/board-layout'
 import {
+  arrangeGroupDrop,
   computeGroupBounds,
   computeSmartLayout,
   deriveVisibleGraph,
   estimateCardSize,
   GROUP_COLLAPSED_H,
   GROUP_COLLAPSED_W,
+  growGroupToFit,
   parsePayload,
   patchPayload
 } from '../lib/board-graph'
@@ -67,11 +70,9 @@ interface ConnectMenuState {
   direction: 'source' | 'target'
 }
 
-interface UndoSnapshot {
-  type: 'move' | 'delete'
-  cards: Card[]
-  links?: BoardLink[]
-}
+type UndoSnapshot =
+  | { type: 'move' | 'delete'; cards: Card[]; links?: BoardLink[] }
+  | { type: 'layout'; boardId: number; before: BoardLayoutChange[]; after: BoardLayoutChange[] }
 
 function setsEqual(a: Set<number>, b: Set<number>): boolean {
   if (a.size !== b.size) return false
@@ -89,6 +90,7 @@ function BoardCanvasInner() {
     addCard,
     updateCard,
     moveCard,
+    applyBoardLayout,
     deleteCard,
     addLink,
     deleteLink,
@@ -123,8 +125,8 @@ function BoardCanvasInner() {
   // 拖拽状态全部放进 Ref：60fps 零多余 React 重渲染
   const draggingIdsRef = useRef<Set<string>>(new Set())
   const dragStartRef = useRef<{
-    cards: Card[]
-    groupOrigin?: { id: number; x: number; y: number; members: Array<{ id: number; x: number; y: number }> }
+    cards: Map<number, Card>
+    carriedMembers: Map<number, Card[]>
   } | null>(null)
 
   // 弹窗与浮层
@@ -190,6 +192,9 @@ function BoardCanvasInner() {
     setSelectedIds(new Set())
     setConnectMenu(null)
     setAutoFocusCardId(null)
+    setDropGroupId(null)
+    dragStartRef.current = null
+    draggingIdsRef.current.clear()
     undoStack.current = []
     redoStack.current = []
     syncUndoCounts()
@@ -396,7 +401,12 @@ function BoardCanvasInner() {
       await spawnCard('group')
       return
     }
-    const bounds = computeGroupBounds(members)
+    const measuredHeights: Record<number, number> = {}
+    for (const m of members) {
+      const h = rf.getNode(String(m.id))?.measured?.height
+      if (h && h > 0) measuredHeights[m.id] = Math.ceil(h)
+    }
+    const bounds = computeGroupBounds(members, measuredHeights)
     const groupCard = await addCard({
       kind: 'group',
       title: `分组 (${members.length})`,
@@ -407,13 +417,11 @@ function BoardCanvasInner() {
       h: bounds.h,
       payload: JSON.stringify({ collapsed: false })
     })
-    for (const m of members) {
-      await updateCard(m.id, { payload: patchPayload(m.payload, { parentId: groupCard.id }) })
-    }
+    await applyBoardLayout(groupCard.board_id, members.map(({ id, x, y }) => ({ id, x, y, parentId: groupCard.id })))
     setAutoFocusCardId(groupCard.id)
     selectOnly([groupCard.id])
     showToast(`已将 ${members.length} 个节点打包为语义分组`)
-  }, [addCard, cards, selectOnly, selectedIds, showToast, spawnCard, updateCard])
+  }, [addCard, applyBoardLayout, cards, rf, selectOnly, selectedIds, showToast, spawnCard])
 
   const ungroupById = useCallback(async (groupId: number) => {
     const members = cards.filter((c) => c.kind !== 'group' && parsePayload(c.payload).parentId === groupId)
@@ -540,7 +548,16 @@ function BoardCanvasInner() {
   const undo = useCallback(async () => {
     const act = undoStack.current.pop()
     if (!act) return
-    if (act.type === 'move') {
+    if (act.type === 'layout') {
+      try {
+        await applyBoardLayout(act.boardId, act.before)
+        redoStack.current.push(act)
+        showToast('已撤销拖放')
+      } catch {
+        undoStack.current.push(act)
+        showToast('无法撤销拖放')
+      }
+    } else if (act.type === 'move') {
       const curSnapshot = act.cards.map((old) => {
         const cur = cards.find((c) => c.id === old.id)
         return cur ? { ...cur } : old
@@ -559,19 +576,33 @@ function BoardCanvasInner() {
         idMap.set(c.id, nc.id)
         restored.push(nc)
       }
-      for (const l of act.links || []) {
-        await addLink(idMap.get(l.from_id) ?? l.from_id, idMap.get(l.to_id) ?? l.to_id, l.label)
+      const remappedLinks = (act.links || []).map((l) => ({
+        ...l,
+        from_id: idMap.get(l.from_id) ?? l.from_id,
+        to_id: idMap.get(l.to_id) ?? l.to_id
+      }))
+      for (const l of remappedLinks) {
+        await addLink(l.from_id, l.to_id, l.label)
       }
-      redoStack.current.push({ type: 'delete', cards: restored })
+      redoStack.current.push({ type: 'delete', cards: restored, links: remappedLinks })
       showToast(`已恢复 ${restored.length} 个节点`)
     }
     syncUndoCounts()
-  }, [addCard, addLink, cards, moveCard, showToast])
+  }, [addCard, addLink, applyBoardLayout, cards, moveCard, showToast])
 
   const redo = useCallback(async () => {
     const act = redoStack.current.pop()
     if (!act) return
-    if (act.type === 'move') {
+    if (act.type === 'layout') {
+      try {
+        await applyBoardLayout(act.boardId, act.after)
+        undoStack.current.push(act)
+        showToast('已重做拖放')
+      } catch {
+        redoStack.current.push(act)
+        showToast('无法重做拖放')
+      }
+    } else if (act.type === 'move') {
       const curSnapshot = act.cards.map((old) => {
         const cur = cards.find((c) => c.id === old.id)
         return cur ? { ...cur } : old
@@ -580,12 +611,12 @@ function BoardCanvasInner() {
       for (const c of act.cards) await moveCard(c.id, c.x, c.y)
       showToast('已重做位置移动')
     } else if (act.type === 'delete') {
-      undoStack.current.push({ type: 'delete', cards: act.cards })
+      undoStack.current.push({ type: 'delete', cards: act.cards, links: act.links })
       for (const c of act.cards) await deleteCard(c.id)
       showToast('已重做删除')
     }
     syncUndoCounts()
-  }, [cards, deleteCard, moveCard, showToast])
+  }, [applyBoardLayout, cards, deleteCard, moveCard, showToast])
 
   // 全局快捷键
   useEffect(() => {
@@ -628,23 +659,10 @@ function BoardCanvasInner() {
       if (mod && e.key.toLowerCase() === 'c' && selectedIds.size > 0) {
         e.preventDefault()
         clipboardRef.current = cards.filter((c) => selectedIds.has(c.id) && c.kind !== 'group')
-        if (clipboardRef.current.length > 0) showToast(`已复制 ${clipboardRef.current.length} 个节点`)
-        return
-      }
-      if (mod && e.key.toLowerCase() === 'v' && clipboardRef.current.length > 0) {
-        e.preventDefault()
-        void (async () => {
-          const newIds: number[] = []
-          for (const c of clipboardRef.current) {
-            const p = parsePayload(c.payload)
-            const nc = await addCard({
-              kind: c.kind, item_id: c.item_id, x: c.x + 36, y: c.y + 36, w: c.w, h: c.h,
-              title: c.title, body: c.body, payload: JSON.stringify({ ...p, parentId: null })
-            })
-            newIds.push(nc.id)
-          }
-          selectOnly(newIds)
-        })()
+        if (clipboardRef.current.length > 0) {
+          void navigator.clipboard.writeText('__capybara_board_nodes__').catch(() => {})
+          showToast(`已复制 ${clipboardRef.current.length} 个节点`)
+        }
         return
       }
       if ((e.key === 'Delete' || e.key === 'Backspace') && (selectedIds.size > 0 || selectedEdgeLinkIdsRef.current.length > 0)) {
@@ -667,21 +685,42 @@ function BoardCanvasInner() {
       window.removeEventListener('keydown', onKeyDown)
       window.removeEventListener('keyup', onKeyUp)
     }
-  }, [addCard, cards, connectMenu, groupSelected, handleDeleteCard, lightbox, redo, rf, selectOnly, selectedIds, showToast, undo, ungroupSelected, zoomMenuOpen])
+  }, [cards, connectMenu, deleteLink, deleteSelectedCards, groupSelected, lightbox, redo, rf, selectedIds, showToast, undo, ungroupSelected, zoomMenuOpen])
 
-  // 系统剪贴板粘贴：URL 自动创建富预览链接卡，普通文本自动创建笔记卡
+  // 统一剪贴板粘贴：精准区分「白板内复制的节点」与「外部复制的 URL / 文本」
   useEffect(() => {
     const onPaste = (e: ClipboardEvent) => {
       const t = e.target as HTMLElement
       if (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable) return
       const text = e.clipboardData?.getData('text/plain')?.trim() || ''
+
+      // 若系统剪贴板仍是我们写入的节点标记，则粘贴白板节点副本
+      if (text === '__capybara_board_nodes__' && clipboardRef.current.length > 0) {
+        e.preventDefault()
+        void (async () => {
+          const newIds: number[] = []
+          for (const c of clipboardRef.current) {
+            const p = parsePayload(c.payload)
+            const nc = await addCard({
+              kind: c.kind, item_id: c.item_id, x: c.x + 36, y: c.y + 36, w: c.w, h: c.h,
+              title: c.title, body: c.body, payload: JSON.stringify({ ...p, parentId: null })
+            })
+            newIds.push(nc.id)
+          }
+          selectOnly(newIds)
+        })()
+        return
+      }
+
       if (!text) return
+      // 用户在外部复制了新内容，清除过期的画布内剪贴板缓存
+      clipboardRef.current = []
       if (/^https?:\/\/\S+$/i.test(text)) {
         e.preventDefault()
         const c = getViewportCenter()
         void createLinkCardAt(text, c.x - 170, c.y - 80)
         showToast('已粘贴链接并抓取预览')
-      } else if (clipboardRef.current.length === 0) {
+      } else {
         e.preventDefault()
         const c = getViewportCenter()
         void addCard({
@@ -849,112 +888,135 @@ function BoardCanvasInner() {
     }))
   }, [activeEdgeIds, deleteLink, updateLink, visibleEdges])
 
-  const findGroupAtPoint = useCallback((cx: number, cy: number, excludeId: number): number | null => {
-    for (const g of cards) {
-      if (g.kind !== 'group' || g.id === excludeId) continue
-      const p = parsePayload(g.payload)
-      if (p.collapsed) continue
-      const sz = estimateCardSize(g)
-      if (cx >= g.x && cx <= g.x + sz.w && cy >= g.y && cy <= g.y + sz.h) return g.id
-    }
-    return null
-  }, [cards])
-
-  const onNodeDragStart: OnNodeDrag = (_ev, node, draggedNodes) => {
-    const allDragged = (draggedNodes && draggedNodes.length > 0 ? draggedNodes : [node])
-    const draggedCards: Card[] = []
-    for (const n of allDragged) {
-      draggingIdsRef.current.add(n.id)
-      const c = cards.find((x) => x.id === Number(n.id))
-      if (c) draggedCards.push({ ...c })
-    }
-    const primaryCard = cards.find((c) => c.id === Number(node.id))
-    if (allDragged.length === 1 && primaryCard?.kind === 'group') {
-      const members = cards
-        .filter((m) => m.kind !== 'group' && parsePayload(m.payload).parentId === primaryCard.id)
-        .map((m) => ({ id: m.id, x: m.x, y: m.y }))
-      for (const m of members) draggingIdsRef.current.add(String(m.id))
-      dragStartRef.current = {
-        cards: [
-          { ...primaryCard },
-          ...cards.filter((m) => members.some((x) => x.id === m.id)).map((m) => ({ ...m }))
-        ],
-        groupOrigin: { id: primaryCard.id, x: primaryCard.x, y: primaryCard.y, members }
-      }
-    } else {
-      dragStartRef.current = { cards: draggedCards }
-    }
+  const findDropGroup = (event: MouseEvent | TouchEvent, drag: NonNullable<typeof dragStartRef.current>) => {
+    if (Array.from(drag.cards.values()).some((card) => card.kind === 'group')) return undefined
+    if (event.type === 'touchcancel') return undefined
+    const pointer = 'changedTouches' in event ? event.changedTouches[0] : event
+    if (!pointer) return undefined
+    const { x, y } = rf.screenToFlowPosition({ x: pointer.clientX, y: pointer.clientY })
+    // 同层分组按绘制顺序查找，重叠时优先命中上方的分组。
+    return [...cards].reverse().find((card) => {
+      if (card.kind !== 'group' || parsePayload(card.payload).collapsed) return false
+      const { w, h } = estimateCardSize(card)
+      return x >= card.x && x <= card.x + w && y >= card.y && y <= card.y + h
+    })
   }
 
-  const onNodeDrag: OnNodeDrag = (_ev, node, draggedNodes) => {
-    const id = Number(node.id)
-    const nx = Math.round(node.position.x)
-    const ny = Math.round(node.position.y)
-    const go = dragStartRef.current?.groupOrigin
-    if (go && go.id === id) {
-      const dx = nx - go.x
-      const dy = ny - go.y
-      const memberMap = new Map(go.members.map((m) => [String(m.id), { x: m.x + dx, y: m.y + dy }]))
-      setRfNodes((prev) => prev.map((n) => {
-        const nextPos = memberMap.get(n.id)
-        return nextPos ? { ...n, position: nextPos } : n
+  const onNodeDragStart: OnNodeDrag = (_event, _node, draggedNodes) => {
+    const ids = new Set(draggedNodes.map((node) => Number(node.id)))
+    const draggedCards = new Map(cards.filter((card) => ids.has(card.id)).map((card) => [card.id, card]))
+    const carriedMembers = new Map<number, Card[]>()
+    for (const card of cards) {
+      if (card.kind === 'group' || ids.has(card.id)) continue
+      const parentId = parsePayload(card.payload).parentId
+      if (parentId == null || draggedCards.get(parentId)?.kind !== 'group') continue
+      const members = carriedMembers.get(parentId) ?? []
+      members.push(card)
+      carriedMembers.set(parentId, members)
+      ids.add(card.id)
+    }
+    draggingIdsRef.current = new Set(Array.from(ids, String))
+    dragStartRef.current = { cards: draggedCards, carriedMembers }
+  }
+
+  const getDraggedPositions = (nodes: Node[], drag: NonNullable<typeof dragStartRef.current>) => {
+    const positions = new Map<number, { x: number; y: number }>()
+    for (const node of nodes) {
+      const id = Number(node.id)
+      const origin = drag.cards.get(id)
+      if (!origin) continue
+      const x = Math.round(node.position.x)
+      const y = Math.round(node.position.y)
+      positions.set(id, { x, y })
+      for (const member of drag.carriedMembers.get(id) ?? []) {
+        positions.set(member.id, { x: member.x + x - origin.x, y: member.y + y - origin.y })
+      }
+    }
+    return positions
+  }
+
+  const onNodeDrag: OnNodeDrag = (event, _node, draggedNodes) => {
+    const drag = dragStartRef.current
+    if (!drag) return
+    if (drag.carriedMembers.size > 0) {
+      const positions = getDraggedPositions(draggedNodes, drag)
+      setRfNodes((prev) => prev.map((node) => {
+        const position = positions.get(Number(node.id))
+        return position && !drag.cards.has(Number(node.id)) ? { ...node, position } : node
       }))
-      return
     }
-    if ((draggedNodes?.length ?? 1) === 1) {
-      const card = cards.find((c) => c.id === id)
-      if (card && card.kind !== 'group') {
-        const sz = estimateCardSize(card)
-        const candidate = findGroupAtPoint(nx + sz.w / 2, ny + sz.h / 2, id)
-        setDropGroupId((prev) => (prev === candidate ? prev : candidate))
-      }
-    }
+    setDropGroupId(findDropGroup(event, drag)?.id ?? null)
   }
 
-  const onNodeDragStop: OnNodeDrag = async (_ev, node, draggedNodes) => {
-    const allDragged = (draggedNodes && draggedNodes.length > 0 ? draggedNodes : [node])
-    const id = Number(node.id)
-    const nx = Math.round(node.position.x)
-    const ny = Math.round(node.position.y)
-    const startSnap = dragStartRef.current
+  const onNodeDragStop: OnNodeDrag = async (event, _node, draggedNodes) => {
+    const drag = dragStartRef.current
     dragStartRef.current = null
     draggingIdsRef.current.clear()
     setDropGroupId(null)
+    if (!drag || activeBoardId == null) return
 
-    const go = startSnap?.groupOrigin
-    if (go && go.id === id) {
-      const dx = nx - go.x
-      const dy = ny - go.y
-      if (dx === 0 && dy === 0) return
-      if (startSnap?.cards.length) pushUndo({ type: 'move', cards: startSnap.cards })
-      await moveCard(id, nx, ny)
-      for (const m of go.members) await moveCard(m.id, m.x + dx, m.y + dy)
-      return
+    const positions = getDraggedPositions(draggedNodes, drag)
+    const byId = new Map(cards.map((card) => [card.id, card]))
+    const changes = new Map<number, BoardLayoutChange>()
+    for (const [id, position] of positions) {
+      const card = byId.get(id)
+      if (card && (card.x !== position.x || card.y !== position.y)) changes.set(id, { id, ...position })
     }
+    if (changes.size === 0) return
 
-    // 仅当坐标确实发生变化时才记录撤销栈并落盘，避免点击节点产生空 Undo 垃圾记录
-    const movedNodes = allDragged.filter((dn) => {
-      const orig = startSnap?.cards.find((c) => c.id === Number(dn.id))
-      return !orig || Math.round(dn.position.x) !== orig.x || Math.round(dn.position.y) !== orig.y
-    })
-    if (movedNodes.length === 0) return
-    if (startSnap?.cards.length) pushUndo({ type: 'move', cards: startSnap.cards })
+    if (!Array.from(drag.cards.values()).some((card) => card.kind === 'group') && event.type !== 'touchcancel') {
+      const target = findDropGroup(event, drag)
+      const targetId = target?.id ?? null
+      const incoming: Card[] = []
+      for (const id of drag.cards.keys()) {
+        const card = byId.get(id)
+        const position = positions.get(id)
+        if (!card || !position || (parsePayload(card.payload).parentId ?? null) === targetId) continue
+        if (target) incoming.push(card)
+        else changes.set(id, { id, ...position, parentId: null })
+      }
 
-    // 支持框选多节点批量拖拽落盘（不再丢失除主节点外的其他节点坐标）
-    for (const dn of movedNodes) {
-      const cid = Number(dn.id)
-      const px = Math.round(dn.position.x)
-      const py = Math.round(dn.position.y)
-      await moveCard(cid, px, py)
-      const card = cards.find((c) => c.id === cid)
-      if (card && card.kind !== 'group') {
-        const sz = estimateCardSize(card)
-        const targetGid = findGroupAtPoint(px + sz.w / 2, py + sz.h / 2, cid)
-        const prevGid = parsePayload(card.payload).parentId ?? null
-        if (targetGid !== prevGid) {
-          await updateCard(cid, { payload: patchPayload(card.payload, { parentId: targetGid }) })
+      if (target) {
+        const existing = cards
+          .filter((card) => card.kind !== 'group' && parsePayload(card.payload).parentId === target.id)
+          .map((card) => ({ ...card, ...(positions.get(card.id) ?? {}) }))
+        const measuredHeights: Record<number, number> = {}
+        for (const member of [...existing, ...incoming]) {
+          const height = rf.getNode(String(member.id))?.measured?.height
+          if (height && height > 0) measuredHeights[member.id] = Math.ceil(height)
+        }
+        const placed = arrangeGroupDrop(target, existing, incoming, measuredHeights)
+        for (const { id, x, y } of placed) changes.set(id, { id, x, y, parentId: target.id })
+
+        const bounds = growGroupToFit(target, [...existing, ...placed], measuredHeights)
+        if (bounds.x !== target.x || bounds.y !== target.y || bounds.w !== target.w || bounds.h !== target.h) {
+          changes.set(target.id, { id: target.id, ...bounds })
         }
       }
+    }
+
+    const after = Array.from(changes.values())
+    const before = after.map(({ id, w, h, parentId }): BoardLayoutChange => {
+      const card = byId.get(id)!
+      return {
+        id, x: card.x, y: card.y,
+        w: w === undefined ? undefined : card.w,
+        h: h === undefined ? undefined : card.h,
+        parentId: parentId === undefined ? undefined : (parsePayload(card.payload).parentId ?? null)
+      }
+    })
+    try {
+      await applyBoardLayout(activeBoardId, after)
+      if (useStore.getState().activeBoardId === activeBoardId) {
+        pushUndo({ type: 'layout', boardId: activeBoardId, before, after })
+      }
+    } catch {
+      if (useStore.getState().activeBoardId !== activeBoardId) return
+      setRfNodes((prev) => prev.map((node) => {
+        const card = byId.get(Number(node.id))
+        return card && changes.has(card.id) ? { ...node, position: { x: card.x, y: card.y } } : node
+      }))
+      showToast('无法保存拖放，请重试')
     }
   }
 

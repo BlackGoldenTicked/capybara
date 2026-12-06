@@ -7,17 +7,33 @@
  *   二次打开瞬间加载，支持一键补全全部缓存、筛选、搜索、大图 Lightbox、卡片详情浮窗与一键存白板。
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react'
+import { useShallow } from 'zustand/react/shallow'
 import { useStore } from '../store'
 import type { Item, ItemRow, XCardMeta } from '../env'
 import { extractTweetId } from '../lib/tweet'
 import { saveArticleToBoard } from '../lib/reader-kit'
 import { XCard, resolveCardPhotos } from './XCard'
 import { Icon } from './icons'
+import { XCanvasMasonry } from './XCanvasMasonry'
 
 type FilterKind = 'all' | 'media' | 'favorite' | 'later'
 type DensityKind = 'auto' | '3' | '4'
 
+interface XCacheState {
+  cards: Record<string, XCardMeta>
+  failedIds: string[]
+  missingIds: string[]
+  syncMeta: { lastSyncAt: number; total: number }
+}
+
+interface XBatchResult {
+  cards: Record<string, XCardMeta>
+  failedIds: string[]
+}
+
+const AUTO_HYDRATE_LIMIT = 15
+const HYDRATE_BATCH_SIZE = 24
 const DENSITY_STORAGE_KEY = 'capybara_x_canvas_density'
 
 function loadSavedDensity(): DensityKind {
@@ -29,114 +45,146 @@ function loadSavedDensity(): DensityKind {
 }
 
 export function XCanvasView() {
-  const {
-    sourceCounts,
-    openInBrowser,
-    setStatus,
-    deleteItem,
-    importTwitterBookmarks,
-    openSettings,
-    loadBoards,
-    showToast
-  } = useStore()
+  const { xCount, openInBrowser, setStatus, deleteItem, importTwitterBookmarks, openSettings, loadBoards, showToast } =
+    useStore(useShallow((state) => ({
+      xCount: state.sourceCounts.x_bookmark ?? 0,
+      openInBrowser: state.openInBrowser,
+      setStatus: state.setStatus,
+      deleteItem: state.deleteItem,
+      importTwitterBookmarks: state.importTwitterBookmarks,
+      openSettings: state.openSettings,
+      loadBoards: state.loadBoards,
+      showToast: state.showToast
+    })))
 
   const [items, setItems] = useState<ItemRow[]>([])
   const [loading, setLoading] = useState(true)
   const [metaMap, setMetaMap] = useState<Record<string, XCardMeta>>({})
+  const [failedIds, setFailedIds] = useState<ReadonlySet<string>>(new Set())
+  const [cacheSnapshot, setCacheSnapshot] = useState<{ needsSyncMark: boolean } | null>(null)
   const [query, setQuery] = useState('')
+  const deferredQuery = useDeferredValue(query)
   const [filter, setFilter] = useState<FilterKind>('all')
   const [density, setDensity] = useState<DensityKind>(loadSavedDensity)
-  const [enriching, setEnriching] = useState(false)
   const [enrichProgress, setEnrichProgress] = useState<{ done: number; total: number } | null>(null)
   const [refreshingIds, setRefreshingIds] = useState<Record<string, boolean>>({})
   const [activeItem, setActiveItem] = useState<ItemRow | null>(null)
   const [lightbox, setLightbox] = useState<string | null>(null)
   const [importing, setImporting] = useState(false)
+  const bodyRef = useRef<HTMLDivElement>(null)
+  const attemptedSnapshot = useRef<typeof cacheSnapshot>(null)
+  const markedSnapshot = useRef<typeof cacheSnapshot>(null)
+  const currentEnrichment = useRef<AbortController | null>(null)
 
-  const autoEnrichedRef = useRef(false)
-  const abortEnrichRef = useRef(false)
-  const xCount = sourceCounts['x_bookmark'] ?? 0
+  const tweetIdsByItem = useMemo(() => new Map(
+    items.map((item) => [item.id, extractTweetId(item.url)] as const)
+  ), [items])
+  const tweetIds = useMemo(() => [...new Set(
+    [...tweetIdsByItem.values()].filter((id): id is string => Boolean(id))
+  )], [tweetIdsByItem])
 
-  /** 加载全部 X 书签 + 瞬间命中本地磁盘缓存 */
-  const fetchItemsAndCache = useCallback(async () => {
+  useEffect(() => {
+    let cancelled = false
     setLoading(true)
-    try {
-      const rows = await window.capybara.invoke('items:list', 'all', '', 'x_bookmark') as ItemRow[]
-      const list = Array.isArray(rows) ? rows : []
-      setItems(list)
+    setCacheSnapshot(null)
+    async function load() {
+      try {
+        const rows = await window.capybara.invoke('items:list', 'all', '', 'x_bookmark') as ItemRow[]
+        if (cancelled) return
+        const list = Array.isArray(rows) ? rows : []
+        setItems(list)
+        const ids = [...new Set(list.map((item) => extractTweetId(item.url)).filter((id): id is string => Boolean(id)))]
+        if (ids.length === 0) return
 
-      const ids = list
-        .map((r) => extractTweetId(r.url))
-        .filter((id): id is string => Boolean(id))
-
-      if (ids.length > 0) {
-        const cached = await window.capybara.invoke('x:getCachedCards', ids) as Record<string, XCardMeta>
-        if (cached && typeof cached === 'object') {
-          setMetaMap((prev) => ({ ...prev, ...cached }))
+        const state = await window.capybara.invoke('x:cacheState', ids) as XCacheState
+        if (cancelled) return
+        // Keep newer results if a batch or single-card refresh completed during the read.
+        setMetaMap((prev) => ({ ...state.cards, ...prev }))
+        setFailedIds(new Set(state.failedIds))
+        setCacheSnapshot({ needsSyncMark: state.missingIds.length > 0
+          || !state.syncMeta.lastSyncAt || state.syncMeta.total !== ids.length })
+      } catch {
+        if (!cancelled) {
+          setFailedIds(new Set())
+          showToast('暂时无法读取 X 书签或缓存，请稍后重试')
         }
+      } finally {
+        if (!cancelled) setLoading(false)
       }
-    } finally {
-      setLoading(false)
     }
+    void load()
+    return () => { cancelled = true }
+  }, [showToast, xCount])
+
+  useEffect(() => () => {
+    currentEnrichment.current?.abort()
+    currentEnrichment.current = null
   }, [])
 
-  useEffect(() => {
-    void fetchItemsAndCache()
-  }, [fetchItemsAndCache, xCount])
-
-  useEffect(() => {
-    return () => { abortEnrichRef.current = true }
-  }, [])
-
-  /** 批量并发拉取未缓存的推文元数据并落盘缓存 */
-  const enrichCards = useCallback(async (tweetIds: string[], opts?: { silent?: boolean }) => {
-    if (tweetIds.length === 0 || enriching) return
-    abortEnrichRef.current = false
-    setEnriching(true)
-    setEnrichProgress({ done: 0, total: tweetIds.length })
-
-    let done = 0
+  const enrichCards = useCallback(async (ids: string[], silent = false) => {
+    if (ids.length === 0 || currentEnrichment.current) return
+    const run = new AbortController()
+    currentEnrichment.current = run
+    setEnrichProgress({ done: 0, total: ids.length })
     let okCount = 0
-    const queue = [...tweetIds]
-    const workers = Array.from({ length: Math.min(3, queue.length) }, async () => {
-      while (queue.length > 0 && !abortEnrichRef.current) {
-        const id = queue.shift()!
-        try {
-          const meta = await window.capybara.invoke('x:fetchCard', id, false) as XCardMeta | null
-          if (meta) {
-            okCount++
-            setMetaMap((prev) => ({ ...prev, [id]: meta }))
+    try {
+      for (let start = 0; start < ids.length && !run.signal.aborted; start += HYDRATE_BATCH_SIZE) {
+        const batch = ids.slice(start, start + HYDRATE_BATCH_SIZE)
+        const result = await window.capybara.invoke('x:fetchBatch', batch) as XBatchResult
+        if (run.signal.aborted) return
+        okCount += Object.keys(result.cards).length
+        setMetaMap((prev) => {
+          let updated: typeof prev | undefined
+          for (const [id, meta] of Object.entries(result.cards)) {
+            if (!prev[id] || prev[id].fetchedAt < meta.fetchedAt) {
+              updated ??= { ...prev }
+              updated[id] = meta
+            }
           }
-        } catch { /* 单条失败跳过 */ }
-        done++
-        setEnrichProgress({ done, total: tweetIds.length })
+          return updated ?? prev
+        })
+        if (result.failedIds.length > 0) {
+          setFailedIds((prev) => new Set([...prev, ...result.failedIds]))
+        }
+        // Unresolved IDs stay eligible for the next manual attempt or visit.
+        setEnrichProgress({ done: start + batch.length, total: ids.length })
       }
-    })
-
-    await Promise.all(workers)
-    setEnriching(false)
-    setEnrichProgress(null)
-    if (!opts?.silent && okCount > 0) {
-      showToast(`已缓存 ${okCount} 张 X 卡片详情，后续打开将瞬间加载`)
+      if (!silent && okCount > 0) showToast(`已缓存 ${okCount} 张 X 卡片详情`)
+    } catch {
+      if (!silent && !run.signal.aborted) showToast('X 卡片补全暂时中断，请稍后重试')
+    } finally {
+      if (currentEnrichment.current === run) {
+        currentEnrichment.current = null
+        setEnrichProgress(null)
+      }
     }
-  }, [enriching, showToast])
+  }, [showToast])
 
-  /** 首次打开画布时，自动温和补全前 15 张尚未缓存的卡片 */
+  const { cachedCount, uncachedIds } = useMemo(() => {
+    let cachedCount = 0
+    for (const id of tweetIdsByItem.values()) {
+      if (id && metaMap[id]) cachedCount++
+    }
+    return {
+      cachedCount,
+      uncachedIds: tweetIds.filter((id) => !metaMap[id] && !failedIds.has(id))
+    }
+  }, [tweetIds, tweetIdsByItem, metaMap, failedIds])
+
   useEffect(() => {
-    if (loading || items.length === 0 || autoEnrichedRef.current) return
-    autoEnrichedRef.current = true
-    const missing: string[] = []
-    for (const r of items) {
-      const id = extractTweetId(r.url)
-      if (id && !metaMap[id]) {
-        missing.push(id)
-        if (missing.length >= 15) break
-      }
-    }
-    if (missing.length > 0) {
-      void enrichCards(missing, { silent: true })
-    }
-  }, [loading, items, metaMap, enrichCards])
+    if (loading || enrichProgress || !cacheSnapshot || attemptedSnapshot.current === cacheSnapshot) return
+    attemptedSnapshot.current = cacheSnapshot
+    void enrichCards(uncachedIds.slice(0, AUTO_HYDRATE_LIMIT), true)
+  }, [loading, enrichProgress, cacheSnapshot, uncachedIds, enrichCards])
+
+  useEffect(() => {
+    if (loading || enrichProgress || uncachedIds.length || !tweetIds.length
+      || !cacheSnapshot?.needsSyncMark || markedSnapshot.current === cacheSnapshot) return
+    markedSnapshot.current = cacheSnapshot
+    void window.capybara.invoke('x:markSynced', tweetIds.length).catch(() => {
+      if (markedSnapshot.current === cacheSnapshot) markedSnapshot.current = null
+    })
+  }, [loading, enrichProgress, uncachedIds.length, tweetIds.length, cacheSnapshot])
 
   /** Esc 关闭大图或详情浮窗 */
   useEffect(() => {
@@ -154,24 +202,12 @@ export function XCanvasView() {
     try { localStorage.setItem(DENSITY_STORAGE_KEY, d) } catch { /* ignore */ }
   }
 
-  /** 统计已缓存进度 */
-  const { cachedCount, uncachedIds } = useMemo(() => {
-    let cached = 0
-    const missing: string[] = []
-    for (const r of items) {
-      const id = extractTweetId(r.url)
-      if (!id) continue
-      if (metaMap[id]) cached++
-      else missing.push(id)
-    }
-    return { cachedCount: cached, uncachedIds: missing }
-  }, [items, metaMap])
-
   /** 过滤与即时搜索 */
   const filteredItems = useMemo(() => {
-    const q = query.trim().toLowerCase()
+    const q = deferredQuery.trim().toLowerCase()
+    if (filter === 'all' && !q) return items
     return items.filter((item) => {
-      const id = extractTweetId(item.url)
+      const id = tweetIdsByItem.get(item.id)
       const meta = id ? metaMap[id] : undefined
 
       if (filter === 'favorite' && item.status !== 'favorite') return false
@@ -194,7 +230,7 @@ export function XCanvasView() {
       }
       return true
     })
-  }, [items, metaMap, filter, query])
+  }, [items, tweetIdsByItem, metaMap, filter, deferredQuery])
 
   const handleToggleStatus = async (item: ItemRow, target: 'later' | 'favorite') => {
     const next = item.status === target ? 'inbox' : target
@@ -238,6 +274,8 @@ export function XCanvasView() {
       } else {
         showToast('暂未获取到该推文详情（可能受网络或删帖限制）')
       }
+    } catch {
+      showToast('暂时无法更新该卡片，请稍后重试')
     } finally {
       setRefreshingIds((prev) => ({ ...prev, [id]: false }))
     }
@@ -247,11 +285,9 @@ export function XCanvasView() {
     if (importing) return
     setImporting(true)
     try {
-      const r = await importTwitterBookmarks()
-      if (r && r.added > 0) {
-        autoEnrichedRef.current = false
-        await fetchItemsAndCache()
-      }
+      await importTwitterBookmarks()
+    } catch {
+      showToast('暂时无法导入 X 书签，请稍后重试')
     } finally {
       setImporting(false)
     }
@@ -328,13 +364,13 @@ export function XCanvasView() {
           {uncachedIds.length > 0 && (
             <button
               className="xct-btn"
-              disabled={enriching}
+              disabled={loading || Boolean(enrichProgress)}
               onClick={() => void enrichCards(uncachedIds)}
               title="批量拉取剩余推文的头像、多图和互动数据并缓存在本地"
             >
-              <Icon name="refresh" size={13} className={enriching ? 'spin' : ''} />
+              <Icon name="refresh" size={13} className={enrichProgress ? 'spin' : ''} />
               <span>
-                {enriching && enrichProgress
+                {enrichProgress
                   ? `缓存中 ${enrichProgress.done}/${enrichProgress.total}`
                   : `补全缓存 (${uncachedIds.length})`}
               </span>
@@ -362,7 +398,7 @@ export function XCanvasView() {
       </header>
 
       {/* 画布滚动区 */}
-      <div className="x-canvas-body">
+      <div className="x-canvas-body" ref={bodyRef}>
         {loading && items.length === 0 ? (
           <div className="x-canvas-empty">
             <span className="te-spinner" />
@@ -391,29 +427,29 @@ export function XCanvasView() {
             </button>
           </div>
         ) : (
-          <div className={`x-masonry x-masonry--${density}`}>
-            {filteredItems.map((item) => {
-              const id = extractTweetId(item.url)
-              const meta = id ? metaMap[id] : undefined
+          <XCanvasMasonry
+            items={filteredItems}
+            density={density}
+            scrollRef={bodyRef}
+            renderCard={(item) => {
+              const id = tweetIdsByItem.get(item.id)
               return (
-                <div key={item.id} className="x-masonry-cell">
-                  <XCard
-                    item={item}
-                    meta={meta}
-                    variant="canvas"
-                    refreshing={Boolean(id && refreshingIds[id])}
-                    onOpenDetail={() => setActiveItem(item)}
-                    onOpenExternal={openInBrowser}
-                    onZoomImage={(src) => setLightbox(src)}
-                    onToggleStatus={(st) => void handleToggleStatus(item, st)}
-                    onSaveToBoard={() => void handleSaveToBoard(item)}
-                    onDelete={() => void handleDelete(item)}
-                    onRefreshMeta={id ? () => void handleRefreshSingle(item) : undefined}
-                  />
-                </div>
+                <XCard
+                  item={item}
+                  meta={id ? metaMap[id] : undefined}
+                  variant="canvas"
+                  refreshing={Boolean(id && refreshingIds[id])}
+                  onOpenDetail={() => setActiveItem(item)}
+                  onOpenExternal={openInBrowser}
+                  onZoomImage={setLightbox}
+                  onToggleStatus={(st) => void handleToggleStatus(item, st)}
+                  onSaveToBoard={() => void handleSaveToBoard(item)}
+                  onDelete={() => void handleDelete(item)}
+                  onRefreshMeta={id ? () => void handleRefreshSingle(item) : undefined}
+                />
               )
-            })}
-          </div>
+            }}
+          />
         )}
       </div>
 
