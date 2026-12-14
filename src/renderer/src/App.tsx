@@ -158,6 +158,7 @@ export default function App() {
       for (const k of Object.keys(st.shortcuts) as ShortcutAction[]) byCombo.set(st.shortcuts[k], k)
       const action = byCombo.get(combo)
       if (!action) return
+      if (st.screen === 'bookmarks' && ['nextItem', 'prevItem', 'archiveItem', 'laterItem', 'favoriteItem', 'openLink'].includes(action)) return
       // 带 ⌘/Ctrl 的全局快捷键即使在输入框中也生效；单键快捷键仅在非输入时触发
       if (!isGlobalCombo(combo) && typing) return
       e.preventDefault()
@@ -228,7 +229,7 @@ export default function App() {
 
         <button className="tb-cmd" title="全局搜索与快速跳转 (⌘K)" {...pressBtn(() => setCmdkOpen(true))}>
           <Icon name="search" size={13} />
-          <span>搜索文章、Star、书签或跳转…</span>
+          <span>搜索文章、网站、书签或跳转…</span>
           <kbd>⌘K</kbd>
         </button>
 

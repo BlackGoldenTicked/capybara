@@ -1,5 +1,5 @@
 import { create } from 'zustand'
-import type { Item, ItemRow, View, Screen, Feed, Board, Card, BoardLink, NetLogEntry, MediaKind, BookmarkTreeNode, BookmarkLink } from './env'
+import type { Item, ItemRow, View, Screen, Feed, Board, Card, BoardLink, NetLogEntry, MediaKind, BookmarkTreeNode } from './env'
 import { applyAppearance, persistAppearance, watchSystemTheme, DEFAULT_APPEARANCE, type Appearance } from './lib/appearance'
 import { DEFAULT_SHORTCUTS, parseShortcuts, type ShortcutAction } from './lib/shortcuts'
 import { setSoundEnabled as audioSetEnabled, setSoundVolume as audioSetVolume, playSound } from './lib/sound'
@@ -131,22 +131,13 @@ interface State {
   purge: (keepArchivedDays: number, maxItems: number) => Promise<void>
 
   // ===== 浏览器收藏夹 =====
+  aiClassifying: boolean
+  bookmarkTarget: number | null
   bookmarkTree: BookmarkTreeNode[]
   bookmarkLoading: boolean
-  activeBookmarkFolderId: number | null
-  activeBookmarkLink: BookmarkLink | null
-  bookmarkRandomLink: BookmarkLink | null
-  aiClassifying: boolean
   loadBookmarkTree: () => Promise<void>
-  setBookmarkFolder: (folderId: number | null) => void
-  selectBookmarkLink: (link: BookmarkLink | null) => void
-  importBookmarks: () => Promise<{ added: number; total: number; folders: number }>
-  importBrowserBookmarks: (opts: { profileId: string; groupByProfile?: boolean }) => Promise<{ added: number; total: number; folders: number }>
-  createBookmarkFolder: (parentId: number, title: string) => Promise<void>
-  renameBookmarkFolder: (id: number, title: string) => Promise<void>
-  deleteBookmarkFolder: (id: number) => Promise<void>
-  deleteBookmarkLink: (id: number) => Promise<void>
-  bookmarkRandomWalk: () => Promise<void>
+  importBookmarks: () => Promise<{ added: number; total: number; failed: number; folders: number }>
+  importBrowserBookmarks: (opts: { profileId: string; groupByProfile?: boolean }) => Promise<{ added: number; total: number; failed: number; folders: number }>
   aiClassifyBookmarks: () => Promise<{ ok: boolean; error: string; classified: number }>
 }
 
@@ -154,6 +145,11 @@ interface State {
 const PAGE_SIZE = 15
 
 const emptyCounts: Record<View, number> = { rss: 0, podcast: 0, video: 0, later: 0, favorite: 0, archived: 0, all: 0 }
+
+function importSummary(r: { added: number; total: number; failed: number }) {
+  if (!r.total && !r.failed) return '未找到可导入的网站'
+  return `新增 ${r.added} 条，跳过 ${r.total - r.added} 条重复网址` + (r.failed ? `，${r.failed} 条无效或不支持` : '')
+}
 
 let loadSeq = 0
 
@@ -163,6 +159,7 @@ export const useStore = create<State>((set, get) => ({
   items: [], itemsLoading: true, itemsPage: 0, itemsDone: false, itemsLoadingMore: false, counts: emptyCounts, sourceCounts: {}, feeds: [], boards: [],
   syncState: { syncing: false, done: 0, total: 0, added: 0, failed: 0 },
   setSyncState: (syncState) => set({ syncState }),
+  selectedId: null, search: '',
   quickAddOpen: false,
   cmdkOpen: false,
   activeBoardId: null,
@@ -170,7 +167,7 @@ export const useStore = create<State>((set, get) => ({
   activeSourceType: null, activeFeed: null, cards: [], links: [], toast: '', toastAction: null, zenMode: false,
   ghSyncing: false, ghSyncError: '',
 
-  bookmarkTree: [], bookmarkLoading: false, activeBookmarkFolderId: null, activeBookmarkLink: null, bookmarkRandomLink: null, aiClassifying: false,
+  bookmarkTarget: null, bookmarkTree: [], bookmarkLoading: false, aiClassifying: false,
 
   appearance: DEFAULT_APPEARANCE,
   soundEnabled: false,
@@ -242,7 +239,7 @@ export const useStore = create<State>((set, get) => ({
     if (itemsDone || itemsLoadingMore) return
     set({ itemsLoadingMore: true })
     try {
-      const more = await window.capybara.invoke('items:listPage', view, search, activeSourceType, activeFeed, itemsPage + 1, PAGE_SIZE) as Promise<ItemRow[]>
+      const more = await window.capybara.invoke('items:listPage', view, search, activeSourceType, activeFeed, itemsPage + 1, PAGE_SIZE) as ItemRow[]
       if (more.length < PAGE_SIZE) set({ itemsDone: true })
       if (more.length > 0) {
         const existing = new Set(get().items.map((i) => i.id))
@@ -686,26 +683,11 @@ export const useStore = create<State>((set, get) => ({
       set({ bookmarkLoading: false })
     }
   },
-  setBookmarkFolder: (folderId) => {
-    set({ activeBookmarkFolderId: folderId, activeBookmarkLink: null, bookmarkRandomLink: null })
-  },
-  selectBookmarkLink: (link) => {
-    set({ activeBookmarkLink: link, bookmarkRandomLink: null })
-  },
   importBrowserBookmarks: async (opts) => {
     try {
-      const r = await window.capybara.invoke('bookmarks:importFromBrowser', opts) as { added: number; total: number; folders: number }
+      const r = await window.capybara.invoke('bookmarks:importFromBrowser', opts) as { added: number; total: number; failed: number; folders: number }
       await get().loadBookmarkTree()
-      if (r.total === 0) {
-        get().showToast('该浏览器 Profile 中没有可导入的书签')
-      } else {
-        set({ activeBookmarkFolderId: 1, activeBookmarkLink: null, bookmarkRandomLink: null })
-        get().showToast(
-          r.added > 0
-            ? `已从浏览器导入 ${r.added} 个新书签（共解析 ${r.total} 个，${r.folders} 个文件夹）`
-            : `已是最新（共扫描 ${r.total} 个书签，均已存在）`
-        )
-      }
+      get().showToast(importSummary(r))
       return r
     } catch (e) {
       get().showToast('浏览器导入失败：' + (e as Error).message)
@@ -714,55 +696,15 @@ export const useStore = create<State>((set, get) => ({
   },
   importBookmarks: async () => {
     try {
-      const r = await window.capybara.invoke('bookmarks:import') as { added: number; total: number; folders: number }
+      const r = await window.capybara.invoke('bookmarks:import') as { added: number; total: number; failed: number; folders: number; canceled?: boolean }
+      if (r.canceled) return r
       await get().loadBookmarkTree()
-      if (r.total === 0) {
-        get().showToast('未解析到任何书签，请检查文件格式是否为浏览器导出的 HTML')
-      } else {
-        // 导入成功后自动选中根文件夹，让右栏立即显示数据
-        set({ activeBookmarkFolderId: 1, activeBookmarkLink: null, bookmarkRandomLink: null })
-        get().showToast(`已导入 ${r.added} 个书签（共 ${r.total} 个，${r.folders} 个文件夹）`)
-      }
+      get().showToast(importSummary(r))
       return r
     } catch (e) {
       get().showToast('导入失败：' + (e as Error).message)
       throw e
     }
-  },
-  createBookmarkFolder: async (parentId, title) => {
-    await window.capybara.invoke('bookmarks:createFolder', parentId, title)
-    await get().loadBookmarkTree()
-  },
-  renameBookmarkFolder: async (id, title) => {
-    await window.capybara.invoke('bookmarks:renameFolder', id, title)
-    await get().loadBookmarkTree()
-  },
-  deleteBookmarkFolder: async (id) => {
-    await window.capybara.invoke('bookmarks:deleteFolder', id)
-    await get().loadBookmarkTree()
-    get().showToast('已删除文件夹')
-  },
-  deleteBookmarkLink: async (id) => {
-    await window.capybara.invoke('bookmarks:deleteLink', id)
-    await get().loadBookmarkTree()
-    if (get().activeBookmarkLink?.id === id) set({ activeBookmarkLink: null })
-    get().showToast('已删除书签')
-  },
-  bookmarkRandomWalk: async () => {
-    const tree = get().bookmarkTree
-    if (!tree.length) return
-    const allLinks: BookmarkLink[] = []
-    const collect = (nodes: BookmarkTreeNode[]) => {
-      for (const node of nodes) {
-        allLinks.push(...node.links)
-        collect(node.children)
-      }
-    }
-    collect(tree)
-    if (allLinks.length === 0) { get().showToast('暂无书签'); return }
-    const random = allLinks[Math.floor(Math.random() * allLinks.length)]
-    set({ bookmarkRandomLink: random, activeBookmarkLink: random })
-    get().showToast(`🎲 ${random.title.slice(0, 20)}`)
   },
   aiClassifyBookmarks: async () => {
     set({ aiClassifying: true })

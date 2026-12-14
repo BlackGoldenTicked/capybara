@@ -82,6 +82,8 @@ export interface BookmarkFolder {
 
 /** 浏览器收藏夹：链接 */
 export interface BookmarkLink {
+  pinned: number
+  opened_at: number
   id: number
   folder_id: number
   title: string
@@ -242,6 +244,7 @@ interface CapybaraBridge {
   onXProgress(cb: (progress: { phase: string; count: number }) => void): () => void
   onNetLog(cb: (entry: NetLogEntry) => void): void
   /** 订阅书签网页缩略图捕获完成事件；返回取消订阅函数 */
+  onBookmarkThumbStatus(cb: (status: import('../../shared/bookmark-thumbs').ThumbStatus) => void): () => void
   onBookmarkThumb(cb: (payload: { url: string; rel: string | null }) => void): () => void
   onXOriginalEvent(cb: (token: string, failed: boolean) => void): () => void
   onXPreviewImage(cb: (request: XPreviewRequest) => void): () => void

@@ -93,7 +93,7 @@ export function Sidebar({ collapsed = false, style, dragging = false }: {
           </button>
         ))}
         <div className="rail-sep" />
-        {/* 2. 外部收藏区：GitHub / X 书签 / 浏览器收藏夹 */}
+        {/* 2. 外部收藏区：GitHub / X 书签 / 网站收藏夹 */}
         <button className={`rail-btn ${screen === 'library' && activeSourceType === 'github' ? 'active' : ''}`} title={`GitHub（${sourceCounts['github'] || 0}）${ghSyncing ? ' · 同步中…' : ghSyncError ? ` · 同步失败：${ghSyncError}` : ''}`} {...pressBtn(() => setSourceType('github'))}>
           <span className="rail-icon" style={icoStyle('github')}>
             {ghSyncing ? <Icon name="refresh" size={19} className="spin" style={icoStyle('github')} /> : <Icon name="github" size={19} style={icoStyle('github')} />}
@@ -102,7 +102,7 @@ export function Sidebar({ collapsed = false, style, dragging = false }: {
         <button className={`rail-btn ${screen === 'library' && activeSourceType === 'x_bookmark' ? 'active' : ''}`} title={`X（${sourceCounts['x_bookmark'] || 0}）`} {...pressBtn(() => setSourceType('x_bookmark'))}>
           <span className="rail-icon"><Icon name="twitter" size={19} style={icoStyle('twitter')} /></span>
         </button>
-        <button className={`rail-btn ${screen === 'bookmarks' ? 'active' : ''}`} title="浏览器收藏夹" {...pressBtn(() => setScreen('bookmarks'))}>
+        <button className={`rail-btn ${screen === 'bookmarks' ? 'active' : ''}`} title="网站收藏夹" {...pressBtn(() => setScreen('bookmarks'))}>
           <span className="rail-icon"><Icon name="bookmark" size={19} style={icoStyle('bookmark')} /></span>
         </button>
         <div className="rail-sep" />
@@ -140,7 +140,7 @@ export function Sidebar({ collapsed = false, style, dragging = false }: {
 
       <div className="nav-sep" />
 
-      {/* 2. 外部收藏区：GitHub / X 书签 / 浏览器收藏夹 统一归组 */}
+      {/* 2. 外部收藏区：GitHub / X 书签 / 网站收藏夹 统一归组 */}
       <nav className="nav-group">
         <div className={`side-item ${screen === 'library' && activeSourceType === 'github' ? 'active' : ''}`} role="button" tabIndex={0}
           {...press(() => setSourceType('github'))}
@@ -172,7 +172,7 @@ export function Sidebar({ collapsed = false, style, dragging = false }: {
           {...press(() => setScreen('bookmarks'))}
           onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setScreen('bookmarks') } }}>
           <span className="side-ico"><Icon name="bookmark" size={16} style={icoStyle('bookmark')} /></span>
-          <span>浏览器收藏夹</span>
+          <span>网站收藏夹</span>
         </div>
       </nav>
 

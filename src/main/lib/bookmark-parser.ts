@@ -11,6 +11,7 @@
  */
 
 import * as cheerio from 'cheerio'
+import type { AnyNode } from 'domhandler'
 
 /** 解析出的书签条目 */
 export interface ParsedBookmark {
@@ -26,7 +27,7 @@ export interface ParsedBookmark {
  * 解析 Netscape Bookmark HTML
  * 使用 cheerio 递归遍历 DL > DT 结构
  */
-export function parseBookmarkHtml(html: string): ParsedBookmark[] {
+export function parseBookmarkHtml(html: string, stats = { failed: 0 }): ParsedBookmark[] {
   const $ = cheerio.load(html)
   const results: ParsedBookmark[] = []
 
@@ -35,7 +36,7 @@ export function parseBookmarkHtml(html: string): ParsedBookmark[] {
    * @param $dl 当前 DL 元素
    * @param currentPath 当前文件夹路径
    */
-  function processDl($dl: cheerio.Cheerio<unknown>, currentPath: string[]): void {
+  function processDl($dl: cheerio.Cheerio<AnyNode>, currentPath: string[]): void {
     // DL 下直接的 DT 子元素（不递归到子 DL 中的 DT）
     $dl.children('dt').each((_, dt) => {
       const $dt = $(dt)
@@ -85,6 +86,7 @@ export function parseBookmarkHtml(html: string): ParsedBookmark[] {
     })
   }
 
+  stats.failed = Math.max(0, $('a[href]').length - results.length)
   return results
 }
 

@@ -78,7 +78,11 @@ import { validateRssUrl } from './sources/rss'
 import { backupWebDAV } from './sync'
 import { netLog, setNetLogWindow } from './netlog'
 import { diagSnapshot, diagTestPurge, diagRefreshFeed, diagRefreshAll, forceRefreshFeed, forceRefreshAll } from './diag'
-import { requestThumbs, refreshThumb } from './lib/thumbs'
+import { addWebsite, openWebsite, editWebsites, restoreWebsites, collectWebsites } from './lib/bookmark-library'
+import {
+  cachedThumbs, refreshThumb, startThumbs, stopThumbs, scheduleThumbScan,
+  prioritizeThumbs, pauseThumbs, thumbStatus
+} from './lib/thumbs'
 
 if (!app.isPackaged) {
   try {
@@ -134,6 +138,7 @@ function persistParsedBookmarks(parsed: ParsedBookmark[]): { added: number; tota
   }
 
   const added = importBookmarkLinks(linksToInsert)
+  if (added) scheduleThumbScan()
   const stats = bookmarkStats()
   return { added, total: parsed.length, folders: stats.folderCount }
 }
@@ -438,6 +443,14 @@ function applyLogo(id: string, persist: boolean) {
   return write.then(() => true, () => false)
 }
 
+function rescanAfter<A extends unknown[], R>(change: (...args: A) => R) {
+  return (...args: A) => {
+    const result = change(...args)
+    scheduleThumbScan()
+    return result
+  }
+}
+
 function createWindow() {
   mainWindow = new BrowserWindow({
     width: 1440, height: 900, minWidth: 1080, minHeight: 680,
@@ -459,7 +472,11 @@ function createWindow() {
     }
     return { action: 'deny' }
   })
-  mainWindow.on('closed', () => { destroyXBrowser(); mainWindow = null })
+  mainWindow.on('closed', () => {
+    destroyXBrowser()
+    mainWindow = null
+    if (process.platform !== 'darwin') stopThumbs()
+  })
   // 网络诊断日志转发目标：开发者模式关闭时窗口仍持有引用，仅面板不渲染
   setNetLogWindow(mainWindow)
   // 开发者模式：启动时自动打开 DevTools（排查网络 / 抓取 / 渲染问题）
@@ -963,19 +980,24 @@ function registerIpc() {
 
     // ===== 浏览器收藏夹 =====
     'bookmarks:tree': (() => getBookmarkTree()) as never,
-    // 链接卡片封面：批量查缩略图缓存，未缓存的入队后台捕获，完成后经 bookmarks:thumbReady 推送
-    'bookmarks:thumbs': ((urls: string[]) =>
-      requestThumbs(urls, (p) => mainWindow?.webContents.send('bookmarks:thumbReady', p))) as never,
-    // 强制重新捕获单个链接的网页预览（删缓存后重入队）
-    'bookmarks:thumbRefresh': ((url: string) =>
-      refreshThumb(url, (p) => mainWindow?.webContents.send('bookmarks:thumbReady', p))) as never,
+    'bookmarks:thumbs': cachedThumbs as never,
+    'bookmarks:thumbStatus': thumbStatus as never,
+    'bookmarks:pauseThumbs': pauseThumbs as never,
+    'bookmarks:prioritize': prioritizeThumbs as never,
+    'bookmarks:add': rescanAfter(addWebsite) as never,
+    'bookmarks:open': openWebsite as never,
+    'bookmarks:edit': rescanAfter(editWebsites) as never,
+    'bookmarks:undo': rescanAfter(restoreWebsites) as never,
+    'bookmarks:collect': collectWebsites as never,
+    'bookmarks:clearRecent': (() => { getDb().exec('UPDATE bookmark_links SET opened_at=0 WHERE opened_at>0') }) as never,
+    'bookmarks:thumbRefresh': refreshThumb as never,
     'bookmarks:stats': (() => bookmarkStats()) as never,
     'bookmarks:createFolder': ((parentId: number, title: string) => createBookmarkFolder(parentId, title)) as never,
     'bookmarks:renameFolder': ((id: number, title: string) => renameBookmarkFolder(id, title)) as never,
-    'bookmarks:deleteFolder': ((id: number) => deleteBookmarkFolder(id)) as never,
+    'bookmarks:deleteFolder': rescanAfter(deleteBookmarkFolder) as never,
     'bookmarks:moveFolder': ((id: number, newParentId: number) => moveBookmarkFolder(id, newParentId)) as never,
     'bookmarks:listLinks': ((folderId: number) => listBookmarkLinks(folderId)) as never,
-    'bookmarks:deleteLink': ((id: number) => deleteBookmarkLink(id)) as never,
+    'bookmarks:deleteLink': rescanAfter(deleteBookmarkLink) as never,
     'bookmarks:detectBrowsers': (() => {
       return detectSystemBrowserProfiles()
     }) as never,
@@ -984,9 +1006,8 @@ function registerIpc() {
       const target = profiles.find((p) => p.id === opts?.profileId)
       if (!target) throw new Error('未找到指定的浏览器配置，请重新扫描')
       const prefix = opts?.groupByProfile ? `${target.browserName} - ${target.profileName}` : undefined
-      const { bookmarks } = parseChromiumBookmarks(target.bookmarksPath, prefix)
-      if (bookmarks.length === 0) return { added: 0, total: 0, folders: bookmarkStats().folderCount }
-      return persistParsedBookmarks(bookmarks)
+      const { bookmarks, failed } = parseChromiumBookmarks(target.bookmarksPath, prefix)
+      return { ...persistParsedBookmarks(bookmarks), failed }
     }) as never,
     'bookmarks:import': (async () => {
       const res = await dialog.showOpenDialog(mainWindow!, {
@@ -994,11 +1015,11 @@ function registerIpc() {
         properties: ['openFile'],
         filters: [{ name: 'HTML 书签文件', extensions: ['html', 'htm'] }]
       })
-      if (res.canceled || !res.filePaths.length) return { added: 0, total: 0, folders: 0 }
+      if (res.canceled || !res.filePaths.length) return { added: 0, total: 0, folders: 0, canceled: true }
       const raw = fs.readFileSync(res.filePaths[0], 'utf-8')
-      const parsed = parseBookmarkHtml(raw)
-      if (parsed.length === 0) return { added: 0, total: 0, folders: 0 }
-      return persistParsedBookmarks(parsed)
+      const stats = { failed: 0 }
+      const parsed = parseBookmarkHtml(raw, stats)
+      return { ...persistParsedBookmarks(parsed), failed: stats.failed }
     }) as never,
 
     // ===== LLM 通用客户端 =====
@@ -1159,15 +1180,21 @@ app.whenReady().then(() => {
   }
   // 2) 窗口先行：保证 UI 永远能打开；次级服务（ingest / scheduler）即便抛错也不再拖垮窗口
   createWindow()
+  try {
+    startThumbs(
+      status => mainWindow?.webContents.send('bookmarks:thumbStatus', status),
+      result => mainWindow?.webContents.send('bookmarks:thumbReady', result)
+    )
+  } catch (e) { console.error('[thumbs] failed:', (e as Error).message) }
   try { startIngestServer() } catch (e) { console.error('[ingest] failed:', (e as Error).message) }
   setSyncProgressListener((s) => {
     if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('sources:syncState', s)
   })
   try { startScheduler(notifyRefresh) } catch (e) { console.error('[scheduler] failed:', (e as Error).message) }
-  app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow() })
+  app.on('activate', () => { if (!mainWindow || mainWindow.isDestroyed()) createWindow() })
 })
 
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit() })
 
 // 退出前截断 WAL + 停止定时 checkpoint
-app.on('before-quit', () => { try { flushXCardCache() } catch { /* */ } try { stopWalCheckpoint(); checkpoint() } catch { /* */ } })
+app.on('before-quit', () => { stopThumbs(); try { flushXCardCache() } catch { /* */ } try { stopWalCheckpoint(); checkpoint() } catch { /* */ } })

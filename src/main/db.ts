@@ -1384,6 +1384,8 @@ export interface BookmarkFolder {
 
 /** 收藏夹链接 */
 export interface BookmarkLink {
+  pinned: number
+  opened_at: number
   id: number
   folder_id: number       // 所属文件夹 ID
   title: string
@@ -1430,6 +1432,10 @@ function migrateBookmarks() {
     ai_categorized INTEGER NOT NULL DEFAULT 0,
     created_at     TEXT    NOT NULL DEFAULT (datetime('now'))
   )`)
+  const fields = db.prepare('PRAGMA table_info(bookmark_links)').all()
+  for (const name of ['pinned', 'opened_at']) {
+    if (!fields.some(field => field.name === name)) db.exec(`ALTER TABLE bookmark_links ADD COLUMN ${name} INTEGER NOT NULL DEFAULT 0`)
+  }
   db.exec(`CREATE INDEX IF NOT EXISTS idx_bm_links_folder ON bookmark_links(folder_id)`)
   try { db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_bm_links_url ON bookmark_links(url)`) } catch { /* 索引已存在 */ }
 
@@ -1502,7 +1508,7 @@ export function renameBookmarkFolder(id: number, title: string): void {
 }
 
 /** 删除文件夹（级联删除子文件夹和链接） */
-export function deleteBookmarkFolder(id: number): void {
+export function deleteBookmarkFolder(id: number, keepLinks = false): void {
   // 不允许删除根目录
   if (id <= 1) return
   // 递归收集所有子文件夹 ID（含自身）
@@ -1516,7 +1522,13 @@ export function deleteBookmarkFolder(id: number): void {
   db.exec('BEGIN')
   try {
     const placeholders = ids.map(() => '?').join(',')
-    db.prepare(`DELETE FROM bookmark_links WHERE folder_id IN (${placeholders})`).run(...ids)
+    if (keepLinks) {
+      const parent = db.prepare('SELECT parent_id FROM bookmark_folders WHERE id = ?').get(id)
+      if (!parent || !parent.parent_id) throw new Error('找不到上级文件夹')
+      db.prepare(`UPDATE bookmark_links SET folder_id=? WHERE folder_id IN (${placeholders})`).run(parent.parent_id, ...ids)
+    } else {
+      db.prepare(`DELETE FROM bookmark_links WHERE folder_id IN (${placeholders})`).run(...ids)
+    }
     db.prepare(`DELETE FROM bookmark_folders WHERE id IN (${placeholders})`).run(...ids)
     db.exec('COMMIT')
   } catch (e) {

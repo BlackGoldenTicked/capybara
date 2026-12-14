@@ -163,14 +163,16 @@ const ROOT_LABELS: Record<string, string> = {
  */
 export function parseChromiumBookmarks(filePath: string, prefixFolder?: string): {
   bookmarks: ParsedBookmark[]
+  failed: number
   folderCount: number
 } {
   const raw = fs.readFileSync(filePath, 'utf-8')
   const json = JSON.parse(raw) as ChromiumBookmarksFile
   const roots = json?.roots
-  if (!roots || typeof roots !== 'object') return { bookmarks: [], folderCount: 0 }
+  if (!roots || typeof roots !== 'object') return { bookmarks: [], folderCount: 0, failed: 0 }
 
   const bookmarks: ParsedBookmark[] = []
+  let failed = 0
   let folderCount = 0
   const basePath = prefixFolder?.trim() ? [prefixFolder.trim()] : []
 
@@ -178,7 +180,7 @@ export function parseChromiumBookmarks(filePath: string, prefixFolder?: string):
     if (!node || typeof node !== 'object') return
     if (node.type === 'url') {
       const url = (node.url || '').trim()
-      if (!url || !/^https?:\/\//i.test(url)) return
+      if (!url || !/^https?:\/\//i.test(url)) { failed++; return }
       bookmarks.push({
         title: (node.name || '').trim() || url,
         url,
@@ -214,7 +216,7 @@ export function parseChromiumBookmarks(filePath: string, prefixFolder?: string):
     walk(rootNode, [...basePath, rootName])
   }
 
-  return { bookmarks, folderCount }
+  return { bookmarks, folderCount, failed }
 }
 
 /** 扫描当前系统已安装的浏览器及各 Profile 的收藏夹信息 */

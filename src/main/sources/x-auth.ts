@@ -80,7 +80,7 @@ function focusAppWindow(): void {
   try {
     if (process.platform === 'darwin') app.focus({ steal: true })
     else app.focus()
-    const main = BrowserWindow.getAllWindows().find((w) => w !== xWindow && !w.isDestroyed())
+    const main = BrowserWindow.getAllWindows().find((w) => w !== xWindow && !w.isDestroyed() && w.isFocusable())
     if (main) {
       if (main.isMinimized()) main.restore()
       main.show()

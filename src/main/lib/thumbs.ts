@@ -1,171 +1,293 @@
-/**
- * 书签链接的网页缩略图（Eagle 式卡片封面）
- *
- * - 卡片首次展示时由主进程用隐藏窗口加载网页并截图，JPEG 缓存到磁盘
- *   （userData/images/thumbs/<sha1(url)>.jpg），渲染层经 cover:// 协议引用：
- *   cover://thumbs/<sha1>.jpg —— 复用已有的 cover 协议，无需新增 scheme
- * - 串行队列 + 复用单个隐藏窗口；in-flight 去重；失败写 .fail 标记，7 天后才重试
- * - 收藏内容变动很少，缓存长期有效，不做主动刷新
- */
-
-import { BrowserWindow } from 'electron'
+import { BrowserWindow, net } from 'electron'
 import path from 'node:path'
-import fs from 'node:fs'
+import fs from 'node:fs/promises'
 import crypto from 'node:crypto'
-import { getImagesDir } from '../db'
+import { getDb, getImagesDir, getSetting, setSetting } from '../db'
+import type { ThumbStatus } from '../../shared/bookmark-thumbs'
 
-const THUMB_W = 640 // 缓存图宽度（高度按比例）
-const CAPTURE_W = 1280 // 捕获视口宽
-const CAPTURE_H = 1024 // 捕获视口高
-const LOAD_TIMEOUT = 20_000 // 页面加载超时
-const SETTLE_MS = 1500 // did-finish-load 后等待懒加载渲染
-const FAIL_TTL = 7 * 24 * 3600 * 1000 // 失败标记有效期
-const UA =
-  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36'
+const THUMB_W = 640
+const LOAD_TIMEOUT = 20_000
+const SETTLE_MS = 1500
+const RETRY_DELAYS = [30 * 60_000, 6 * 3600_000, 24 * 3600_000, 7 * 24 * 3600_000]
+const UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36'
+const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms))
+const directory = () => path.join(getImagesDir(), 'thumbs')
+const hash = (url: string) => crypto.createHash('sha1').update(url).digest('hex')
+const imagePath = (url: string) => path.join(directory(), hash(url) + '.jpg')
+const failurePath = (url: string) => path.join(directory(), hash(url) + '.fail')
 
-/** 推送给渲染层的缩略图就绪事件载荷；rel 为 null 表示捕获失败 */
-export interface ThumbReady {
-  url: string
-  rel: string | null
-}
-export type ThumbSender = (payload: ThumbReady) => void
-
-function thumbsDir(): string {
-  const dir = path.join(getImagesDir(), 'thumbs')
-  fs.mkdirSync(dir, { recursive: true })
-  return dir
+function supported(raw: string) {
+  const url = URL.parse(raw)
+  return !!url && ['https:', 'http:'].includes(url.protocol) && !url.username && !url.password
 }
 
-function hashOf(url: string): string {
-  return crypto.createHash('sha1').update(url).digest('hex')
-}
-
-/** 已缓存则返回 cover:// 下的相对路径，否则 null */
-function cachedRel(url: string): string | null {
-  const rel = `thumbs/${hashOf(url)}.jpg`
-  return fs.existsSync(path.join(getImagesDir(), rel)) ? rel : null
-}
-
-/** 近期捕获失败过（7 天内）则不再重试，避免反复加载死链 */
-function failedRecently(url: string): boolean {
+// Check the JPEG markers without decoding hundreds of full images at launch.
+async function cached(url: string) {
+  const file = await fs.open(imagePath(url), 'r').catch(() => null)
+  if (!file) return false
   try {
-    const st = fs.statSync(path.join(thumbsDir(), `${hashOf(url)}.fail`))
-    return Date.now() - st.mtimeMs < FAIL_TTL
+    const { size } = await file.stat()
+    if (size < 128) return false
+    const ends = Buffer.alloc(4)
+    await file.read(ends, 0, 2, 0)
+    await file.read(ends, 2, 2, size - 2)
+    return ends.readUInt16BE(0) === 0xffd8 && ends.readUInt16BE(2) === 0xffd9
   } catch {
     return false
+  } finally {
+    await file.close()
   }
 }
 
-function markFail(url: string): null {
-  try { fs.writeFileSync(path.join(thumbsDir(), `${hashOf(url)}.fail`), '') } catch { /* ignore */ }
+export async function cachedThumbs(urls: string[]) {
+  const names = new Set(await fs.readdir(directory()).catch(() => []))
+  return Object.fromEntries(urls.map(url => {
+    const file = hash(url) + '.jpg'
+    return [url, names.has(file) ? 'thumbs/' + file : null]
+  }))
+}
+
+interface Retry { attempts: number; after: number }
+async function readRetry(url: string): Promise<Retry | null> {
+  try {
+    const data = JSON.parse(await fs.readFile(failurePath(url), 'utf8'))
+    if (Number.isSafeInteger(data.attempts) && data.attempts > 0 && Number.isFinite(data.after)) return data
+  } catch { /* Missing or empty legacy failure markers are eligible for another try. */ }
   return null
 }
 
-const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
-
-// ===== 隐藏捕获窗口（复用单实例） =====
 let win: BrowserWindow | null = null
-function captureWindow(): BrowserWindow {
+function releaseWindow() {
+  if (win && !win.isDestroyed()) win.destroy()
+  win = null
+}
+
+function captureWindow() {
   if (win && !win.isDestroyed()) return win
   win = new BrowserWindow({
-    show: false,
-    width: CAPTURE_W,
-    height: CAPTURE_H,
-    webPreferences: { contextIsolation: true, nodeIntegration: false, backgroundThrottling: false },
+    show: false, focusable: false, skipTaskbar: true, width: 1280, height: 1024,
+    webPreferences: {
+      partition: 'bookmark-capture', sandbox: true, contextIsolation: true, nodeIntegration: false,
+      backgroundThrottling: false, disableDialogs: true, disableHtmlFullscreenWindowResize: true
+    }
   })
-  win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+  const wc = win.webContents
+  wc.setAudioMuted(true)
+  wc.on('login', (event, _details, _auth, callback) => { event.preventDefault(); callback() })
+  wc.on('will-prevent-unload', event => event.preventDefault())
+  wc.setWindowOpenHandler(() => ({ action: 'deny' }))
+  const session = wc.session
+  session.setPermissionRequestHandler((_wc, _permission, callback) => callback(false))
+  session.setPermissionCheckHandler(() => false)
+  if (!session.listenerCount('will-download')) session.on('will-download', event => event.preventDefault())
+  session.webRequest.onBeforeRequest((details, callback) => {
+    callback({ cancel: details.resourceType === 'media' ||
+      (details.resourceType === 'mainFrame' && !supported(details.url)) })
+  })
+  wc.on('will-navigate', (event, url) => { if (!supported(url)) event.preventDefault() })
   return win
 }
 
-// ===== 串行捕获队列 =====
-const queue: string[] = []
-const inflight = new Set<string>()
-let pumping = false
-let sender: ThumbSender | null = null
-
-/**
- * 批量查询缓存并把未缓存的 url 入队；立即返回 { url: rel | null }。
- * 捕获完成后通过 send 回调推送 ThumbReady（由调用方转发给渲染层）。
- */
-export function requestThumbs(urls: string[], send: ThumbSender): Record<string, string | null> {
-  sender = send
-  const out: Record<string, string | null> = {}
-  for (const u of urls) {
-    const rel = cachedRel(u)
-    out[u] = rel
-    if (rel) continue
-    if (failedRecently(u) || inflight.has(u) || queue.includes(u)) continue
-    queue.push(u)
-  }
-  void pump()
-  return out
-}
-
-/** 强制重新捕获：删除缓存与失败标记后重新入队（卡片上的刷新按钮） */
-export function refreshThumb(url: string, send: ThumbSender): void {
-  sender = send
-  try { fs.unlinkSync(path.join(getImagesDir(), `thumbs/${hashOf(url)}.jpg`)) } catch { /* 本就无缓存 */ }
-  try { fs.unlinkSync(path.join(thumbsDir(), `${hashOf(url)}.fail`)) } catch { /* ignore */ }
-  if (!inflight.has(url) && !queue.includes(url)) queue.push(url)
-  void pump()
-}
-
-async function pump(): Promise<void> {
-  if (pumping) return
-  pumping = true
+async function capture(url: string) {
+  const wc = captureWindow().webContents
+  let timeout: ReturnType<typeof setTimeout> | undefined
+  // A stalled navigation or compositor may never complete, even after destruction.
+  const deadline = new Promise<never>((_, reject) => {
+    timeout = setTimeout(() => reject(new Error('Capture timed out')), LOAD_TIMEOUT)
+  })
   try {
-    while (queue.length > 0) {
-      const url = queue.shift()!
-      inflight.add(url)
-      const rel = await captureOne(url)
-      inflight.delete(url)
-      sender?.({ url, rel })
-    }
+    return await Promise.race([renderPage(wc, url), deadline])
   } finally {
-    pumping = false
+    clearTimeout(timeout)
   }
 }
 
-async function captureOne(url: string): Promise<string | null> {
+async function renderPage(wc: Electron.WebContents, url: string) {
+  let status = 0
+  const onNavigate = (_e: Electron.Event, _url: string, code: number) => { status = code }
+  wc.on('did-navigate', onNavigate)
   try {
-    const u = new URL(url)
-    if (!/^https?:$/.test(u.protocol)) return null
-  } catch {
-    return null
-  }
-
-  const w = captureWindow()
-  let failed = false
-  const onFinish = () => { failed = false }
-  const onFail = () => { failed = true }
-
-  try {
-    w.webContents.on('did-finish-load', onFinish)
-    w.webContents.on('did-fail-load', onFail)
-    try {
-      await Promise.race([
-        w.webContents.loadURL(url, { userAgent: UA }),
-        sleep(LOAD_TIMEOUT),
-      ])
-    } catch {
-      failed = true // loadURL 直接 reject（DNS/证书等）
-    }
-    if (failed) return markFail(url)
-
-    // 等待懒加载内容（图片/字体/SPA 首屏）
+    await wc.loadURL(url, { userAgent: UA })
+    if (status >= 400) throw new Error('Page unavailable')
+    wc.navigationHistory.clear()
     await sleep(SETTLE_MS)
-
-    const img = await w.webContents.capturePage()
-    if (img.isEmpty()) return markFail(url)
-    const buf = img.resize({ width: THUMB_W }).toJPEG(82)
-    const rel = `thumbs/${hashOf(url)}.jpg`
-    fs.writeFileSync(path.join(getImagesDir(), rel), buf)
-    try { fs.unlinkSync(path.join(thumbsDir(), `${hashOf(url)}.fail`)) } catch { /* ignore */ }
-    return rel
-  } catch {
-    return markFail(url)
+    if (status >= 400 || wc.isLoadingMainFrame()) throw new Error('Unstable page')
+    const image = await wc.capturePage()
+    if (image.isEmpty()) throw new Error('Empty capture')
+    const sample = image.resize({ width: 64 }).toBitmap()
+    if (!sample.some((value, i) => Math.abs(value - sample[i % 4]) > 8)) throw new Error('Blank capture')
+    return image.resize({ width: THUMB_W }).toJPEG(82)
   } finally {
-    w.webContents.off('did-finish-load', onFinish)
-    w.webContents.off('did-fail-load', onFail)
+    if (!wc.isDestroyed()) wc.off('did-navigate', onNavigate)
+  }
+}
+
+// One worker owns all jobs. Renderer navigation only changes priority.
+const waiting = new Set<string>()
+const manual = new Set<string>()
+const deferred = new Map<string, Retry>()
+let visible: string[] = []
+let active: string | null = null
+let paused = false
+let offline = false
+let stopped = true
+let timer: ReturnType<typeof setTimeout> | undefined
+let scanTimer: ReturnType<typeof setTimeout> | undefined
+let notify: (status: ThumbStatus) => void
+let ready: (result: { url: string; rel: string | null }) => void
+let revision = 0
+
+export function thumbStatus(): ThumbStatus {
+  return { pending: waiting.size + Number(!!active), deferred: deferred.size, current: active, paused, offline }
+}
+
+export function startThumbs(onStatus: typeof notify, onReady: typeof ready) {
+  notify = onStatus
+  ready = onReady
+  stopped = false
+  paused = getSetting('bookmark_thumbs_paused') === '1'
+  scheduleThumbScan(1500)
+}
+
+export function stopThumbs() {
+  stopped = true
+  revision++
+  clearTimeout(scanTimer)
+  clearTimeout(timer)
+  releaseWindow()
+}
+
+export function scheduleThumbScan(delay = 250) {
+  if (stopped) return
+  const id = ++revision
+  clearTimeout(scanTimer)
+  scanTimer = setTimeout(() => {
+    void scan(id).catch(() => {
+      if (!stopped && id === revision) scheduleThumbScan(60_000)
+    })
+  }, delay)
+}
+
+async function scan(id: number) {
+  await fs.mkdir(directory(), { recursive: true })
+  const files = new Set(await fs.readdir(directory()))
+  if (id !== revision) return
+  const rows = getDb().prepare('SELECT url FROM bookmark_links ORDER BY pinned DESC, add_date DESC, id DESC').all()
+  const urls = new Set(rows.map(row => String(row.url)).filter(supported))
+  for (const url of waiting) if (!urls.has(url)) { waiting.delete(url); manual.delete(url) }
+  for (const url of deferred.keys()) if (!urls.has(url)) deferred.delete(url)
+  const list = [...urls]
+  // Bound file descriptors and yield to the app between batches.
+  for (let i = 0; i < list.length && id === revision; i += 12) {
+    await Promise.all(list.slice(i, i + 12).map(async url => {
+      if (active === url || manual.has(url)) return
+      const key = hash(url)
+      const exists = files.has(key + '.jpg') && await cached(url)
+      const retry = !exists && files.has(key + '.fail') ? await readRetry(url) : null
+      if (id !== revision || manual.has(url) || active === url) return
+      if (exists) {
+        waiting.delete(url)
+        deferred.delete(url)
+      } else if (retry && retry.after > Date.now()) {
+        deferred.set(url, retry)
+        waiting.delete(url)
+      } else {
+        deferred.delete(url)
+        waiting.add(url)
+      }
+    }))
+  }
+  if (id === revision) {
+    // Reapply pinned / newest order after imports, regardless of disk read order.
+    for (const url of urls) if (waiting.delete(url)) waiting.add(url)
+    wake()
+  }
+}
+
+export function prioritizeThumbs(urls: string[]) {
+  visible = urls.slice(0, 80)
+}
+
+export function pauseThumbs(value: boolean) {
+  paused = !!value
+  setSetting('bookmark_thumbs_paused', paused ? '1' : '0')
+  wake()
+  return thumbStatus()
+}
+
+export function refreshThumb(url: string) {
+  if (!supported(url) || !isBookmark(url)) throw new Error('无法为该网址生成截图')
+  if (active === url) return
+  manual.add(url)
+  waiting.add(url)
+  deferred.delete(url)
+  wake()
+}
+
+function isBookmark(url: string) {
+  return !!getDb().prepare('SELECT 1 FROM bookmark_links WHERE url=?').get(url)
+}
+
+function wake(delay = 0) {
+  if (stopped) return
+  notify(thumbStatus())
+  if (active) return
+  clearTimeout(timer)
+  timer = setTimeout(() => void next(), delay)
+}
+
+async function next() {
+  if (stopped || active) return
+  let retryAt = Infinity
+  for (const [url, retry] of deferred) {
+    if (retry.after <= Date.now()) { waiting.add(url); deferred.delete(url) }
+    else retryAt = Math.min(retryAt, retry.after)
+  }
+  const url = manual.values().next().value ?? (paused ? undefined :
+    visible.find(item => waiting.has(item)) ?? waiting.values().next().value)
+  offline = !!url && !net.isOnline()
+  if (!url || offline) {
+    releaseWindow()
+    if (offline) wake(30_000)
+    else if (Number.isFinite(retryAt)) wake(Math.max(1000, retryAt - Date.now()))
+    else notify(thumbStatus())
+    return
+  }
+  const force = manual.delete(url)
+  waiting.delete(url)
+  active = url
+  notify(thumbStatus())
+  try {
+    if (!isBookmark(url)) return
+    if (!force && await cached(url)) return
+    if (stopped) return
+    const bytes = await capture(url)
+    if (stopped || !isBookmark(url)) return
+    await fs.mkdir(directory(), { recursive: true })
+    // Keep the last good image even if refresh fails or the app exits mid-write.
+    const target = imagePath(url)
+    await fs.writeFile(target + '.part', bytes)
+    await fs.rename(target + '.part', target)
+    await fs.unlink(failurePath(url)).catch(() => {})
+    ready({ url, rel: 'thumbs/' + hash(url) + '.jpg' })
+  } catch {
+    releaseWindow()
+    if (stopped) return
+    if (!net.isOnline()) {
+      waiting.add(url)
+      if (force) manual.add(url)
+    } else {
+      if (!await cached(url)) {
+        const last = await readRetry(url)
+        const attempts = Math.min((last?.attempts ?? 0) + 1, RETRY_DELAYS.length)
+        const retry = { attempts, after: Date.now() + RETRY_DELAYS[attempts - 1] }
+        deferred.set(url, retry)
+        await fs.writeFile(failurePath(url), JSON.stringify(retry)).catch(() => {})
+      }
+      ready({ url, rel: null })
+    }
+  } finally {
+    active = null
+    wake(250)
   }
 }

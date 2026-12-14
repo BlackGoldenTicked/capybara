@@ -1,3 +1,4 @@
+import type { ThumbStatus } from '../shared/bookmark-thumbs'
 import type { XBrowserState, XCollectionRequest, XLocalMuteChange, XPreviewRequest } from '../shared/x-browser'
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
 
@@ -35,7 +36,8 @@ const validChannels = [
   'db:tables', 'db:rows',
   'diag:snapshot', 'diag:testPurge', 'diag:testRefreshOne', 'diag:testRefreshAll', 'diag:testForceOne', 'diag:testForceAll',
   'bookmarks:tree', 'bookmarks:stats', 'bookmarks:createFolder', 'bookmarks:renameFolder', 'bookmarks:deleteFolder', 'bookmarks:moveFolder', 'bookmarks:listLinks', 'bookmarks:deleteLink', 'bookmarks:import', 'bookmarks:detectBrowsers', 'bookmarks:importFromBrowser', 'bookmarks:aiClassify',
-  'bookmarks:thumbs',
+  'bookmarks:thumbs', 'bookmarks:thumbStatus', 'bookmarks:pauseThumbs', 'bookmarks:prioritize', 'bookmarks:add', 'bookmarks:open', 'bookmarks:edit',
+  'bookmarks:undo', 'bookmarks:collect', 'bookmarks:clearRecent',
   'bookmarks:thumbRefresh',
   'llm:providers', 'llm:config', 'llm:saveConfig', 'llm:test'
 ] as const
@@ -73,6 +75,11 @@ contextBridge.exposeInMainWorld('capybara', {
     ipcRenderer.on('net:log', (_e, payload) => cb(payload))
   },
   /** 订阅书签网页缩略图捕获完成事件；返回取消订阅函数 */
+  onBookmarkThumbStatus: (cb: (status: ThumbStatus) => void) => {
+    const handler = (_e: unknown, status: ThumbStatus) => cb(status)
+    ipcRenderer.on('bookmarks:thumbStatus', handler)
+    return () => ipcRenderer.removeListener('bookmarks:thumbStatus', handler)
+  },
   onBookmarkThumb: (cb: (payload: { url: string; rel: string | null }) => void) => {
     const handler = (_e: unknown, payload: { url: string; rel: string | null }) => cb(payload)
     ipcRenderer.on('bookmarks:thumbReady', handler)

@@ -1,505 +1,451 @@
-/**
- * 浏览器收藏夹视图
- *
- * 布局：左栏树形结构 + 右栏详情
- * 逻辑：
- *   - 左栏：VS Code 资源管理器式树（文件夹 + 内联链接），单击文件夹 = 选中 + 展开/收起，单击链接 = 直接打开
- *   - 右栏：子文件夹全宽行列表 + 链接 Eagle 式卡片网格（封面 + 名称 + 域名），
- *     单击卡片选中、双击/回车打开浏览器，无二次详情页
- *   - 首次加载后默认选中并展开根节点
- *   - hover 文件夹显示随机按钮
- *   - 管理功能（导入/AI分类）已移至「设置 → 浏览器收藏夹」
- */
-
-import { useState, useEffect, useMemo, useCallback, useRef } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { DotsThree, PushPin, Copy, Pause, Play } from '@phosphor-icons/react'
 import { useStore } from '../store'
 import { Icon } from './icons'
-import { press, pressBtn } from '../lib/press'
-import { feedColor } from '../lib/feedColor'
-import type { BookmarkTreeNode, BookmarkLink } from '../env'
-import type { CSSProperties } from 'react'
+import { indexWebsites, websiteResults, type Folder, type Scope, type Sort, type Website } from '../lib/bookmark-library'
+import { Directory, titles } from './bookmarks/Directory'
+import { SiteEntry, QuickLook, useCovers } from './bookmarks/Views'
+import { WebsiteDialog, Menu, invoke, type Action } from './bookmarks/Actions'
+import '../styles/websites.css'
 
-const STORAGE_KEY = 'capybara:bookmark-expanded:v2'
-
-/** 从 localStorage 读取展开状态；从未保存过返回 null（与「手动全部收起」区分） */
-function loadExpandedIds(): Set<number> | null {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY)
-    if (raw) return new Set(JSON.parse(raw) as number[])
-  } catch { /* ignore */ }
-  return null
+type Preferences = {
+  scope: Scope; expanded: number[]; width: number; collapsed: boolean; recursive: boolean
+  sort: Sort; galleries: Record<string, boolean>
+}
+type Popup = { x: number; y: number; folder?: Folder; site?: Website; more?: boolean }
+const storage = 'capybara:website-library:v1'
+function initial(): Preferences {
+  const defaults: Preferences = { scope: 'all', expanded: [], width: 196, collapsed: false, recursive: true, sort: 'new', galleries: {} }
+  try { return { ...defaults, ...JSON.parse(localStorage.getItem(storage) || '{}') } }
+  catch { return defaults }
 }
 
-/** 保存展开状态到 localStorage */
-function saveExpandedIds(ids: Set<number>) {
-  try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify([...ids]))
-  } catch { /* ignore */ }
-}
-
-/** 递归渲染文件夹树（嵌套缩进 + 引导线，单击文件夹 = 选中 + 展开/收起） */
-function FolderNode({ node, activeFolderId, onSelect, onRename, onDelete, expandedIds, onToggle, onRandom }: {
-  node: BookmarkTreeNode
-  activeFolderId: number | null
-  onSelect: (folderId: number) => void
-  onRename: (id: number, title: string) => void
-  onDelete: (id: number) => void
-  expandedIds: Set<number>
-  onToggle: (id: number) => void
-  onRandom: (folderId: number) => void
-}) {
-  const expanded = expandedIds.has(node.folder.id)
-  const [editing, setEditing] = useState(false)
-  const [editTitle, setEditTitle] = useState(node.folder.title)
-  const [confirmDel, setConfirmDel] = useState(false)
-  const [hovered, setHovered] = useState(false)
-  const isActive = activeFolderId === node.folder.id
-  const isRoot = node.folder.id <= 1
-  const hasContent = node.children.length > 0 || node.links.length > 0
-
-  const commitRename = () => {
-    const t = editTitle.trim()
-    if (t && t !== node.folder.title) onRename(node.folder.id, t)
-    setEditing(false)
-  }
-
-  return (
-    <div className="bm-node">
-      <div
-        className={`bm-folder-row ${isActive ? 'active' : ''}`}
-        role="button" tabIndex={0}
-        onMouseEnter={() => setHovered(true)}
-        onMouseLeave={() => setHovered(false)}
-        {...press(() => { onSelect(node.folder.id); if (hasContent) onToggle(node.folder.id) })}
-        onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onSelect(node.folder.id); if (hasContent) onToggle(node.folder.id) } }}
-      >
-        {hasContent ? (
-          <button className="bm-toggle" {...pressBtn((e) => { e.stopPropagation(); onToggle(node.folder.id) })}>
-            <Icon name={expanded ? 'chevronDown' : 'chevronRight'} size={12} />
-          </button>
-        ) : (
-          <span className="bm-toggle-placeholder" />
-        )}
-        <span className={`bm-folder-icon ${expanded ? 'open' : ''}`}>
-          <Icon name="folder" size={14} />
-        </span>
-        {editing ? (
-          <input
-            className="bm-rename-input"
-            value={editTitle}
-            autoFocus
-            onPointerDown={(e) => e.stopPropagation()}
-            onChange={(e) => setEditTitle(e.target.value)}
-            onBlur={commitRename}
-            onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); commitRename() } if (e.key === 'Escape') { setEditTitle(node.folder.title); setEditing(false) } }}
-          />
-        ) : (
-          <span className="bm-folder-name" onPointerDown={(e) => { if (e.detail === 2) { e.stopPropagation(); setEditing(true) } }}>
-            {node.folder.title}
-          </span>
-        )}
-        <span className="bm-count">{node.linkCount || ''}</span>
-        <span className="bm-actions">
-          {hovered && (node.linkCount ?? node.links.length) > 0 && (
-            <button className="bm-folder-random" title="随机打开一个链接" {...pressBtn((e) => { e.stopPropagation(); onRandom(node.folder.id) })}>
-              <Icon name="shuffle" size={12} />
-            </button>
-          )}
-        </span>
-        {!isRoot && !editing && (
-          <button className="bm-folder-del" title="删除文件夹" {...pressBtn((e) => { e.stopPropagation(); setConfirmDel(true) })}>
-            <Icon name="trash" size={11} />
-          </button>
-        )}
-        {confirmDel && (
-          <span className="bm-del-confirm" onPointerDown={(e) => e.stopPropagation()}>
-            <button className="bm-del-cancel" onPointerDown={(e) => { e.stopPropagation(); e.preventDefault(); setConfirmDel(false) }}>取消</button>
-            <button className="bm-del-ok" onPointerDown={(e) => { e.stopPropagation(); e.preventDefault(); onDelete(node.folder.id); setConfirmDel(false) }}>删除</button>
-          </span>
-        )}
-      </div>
-      {expanded && (
-        <div className="bm-children">
-          {node.children.map((child) => (
-            <FolderNode
-              key={child.folder.id}
-              node={child}
-              activeFolderId={activeFolderId}
-              onSelect={onSelect}
-              onRename={onRename}
-              onDelete={onDelete}
-              expandedIds={expandedIds}
-              onToggle={onToggle}
-              onRandom={onRandom}
-            />
-          ))}
-          {node.links.map((link) => (
-            <LinkRow key={link.id} link={link} />
-          ))}
-        </div>
-      )}
-    </div>
-  )
-}
-
-/** 文件夹内的链接行（内联在树形中，单击直接打开浏览器） */
-function LinkRow({ link }: { link: BookmarkLink }) {
-  const { openInBrowser, deleteBookmarkLink } = useStore()
-  const [confirmDel, setConfirmDel] = useState(false)
-
-  return (
-    <div
-      className="bm-link-row"
-      {...press(() => openInBrowser(link.url))}
-    >
-      <span className="bm-link-icon"><Icon name="link" size={12} /></span>
-      <span className="bm-link-title" title={link.url}>{link.title}</span>
-      {link.ai_category && <span className="bm-ai-tag" title={link.ai_category}>{link.ai_category.split(' > ')[0]}</span>}
-      <button className="bm-link-del" title="删除" {...pressBtn((e) => { e.stopPropagation(); setConfirmDel(true) })}>
-        <Icon name="trash" size={10} />
-      </button>
-      {confirmDel && (
-        <span className="bm-del-confirm" onPointerDown={(e) => e.stopPropagation()}>
-          <button className="bm-del-cancel" onPointerDown={(e) => { e.stopPropagation(); e.preventDefault(); setConfirmDel(false) }}>取消</button>
-          <button className="bm-del-ok" onPointerDown={(e) => { e.stopPropagation(); e.preventDefault(); void deleteBookmarkLink(link.id); setConfirmDel(false) }}>删除</button>
-        </span>
-      )}
-    </div>
-  )
-}
-
-/** 从树中查找某个文件夹节点 */
-function findFolderNode(nodes: BookmarkTreeNode[], folderId: number): BookmarkTreeNode | null {
-  for (const node of nodes) {
-    if (node.folder.id === folderId) return node
-    const found = findFolderNode(node.children, folderId)
-    if (found) return found
-  }
-  return null
-}
-
-/** 提取 URL 的域名（用于卡片取色与展示） */
-function hostOf(url: string): string {
-  try { return new URL(url).hostname.replace(/^www\./, '') } catch { return url }
-}
-
-/** 从树中查找到某文件夹的路径（含自身，用于面包屑） */
-function findFolderPath(nodes: BookmarkTreeNode[], folderId: number, trail: BookmarkTreeNode[] = []): BookmarkTreeNode[] | null {
-  for (const node of nodes) {
-    const next = [...trail, node]
-    if (node.folder.id === folderId) return next
-    const found = findFolderPath(node.children, folderId, next)
-    if (found) return found
-  }
-  return null
-}
-
-/** 链接卡片（Eagle 式：网页截图封面 + 名称 + 域名；单击选中、双击打开） */
-function LinkCards({ links, thumbs }: { links: BookmarkLink[]; thumbs: Record<string, string> }) {
-  const { selectBookmarkLink, activeBookmarkLink, openInBrowser, deleteBookmarkLink } = useStore()
-  const [confirmDel, setConfirmDel] = useState<number | null>(null)
-
-  if (links.length === 0) return null
-
-  return (
-    <>
-      {links.map((link) => {
-          const host = hostOf(link.url)
-          const color = feedColor(host)
-          const shot = thumbs[link.url]
-          const selected = activeBookmarkLink?.id === link.id
-          return (
-            <div
-              key={link.id}
-              className={`bm-cover-card ${selected ? 'selected' : ''}`}
-              role="button" tabIndex={0}
-              title={`${link.title}\n${link.url}`}
-              {...press(() => selectBookmarkLink(link))}
-              onDoubleClick={() => openInBrowser(link.url)}
-              onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); openInBrowser(link.url) } }}
-            >
-              <div
-                className="bm-cover-thumb"
-                style={shot ? undefined : { background: `linear-gradient(160deg, ${color}40, ${color}12 55%, ${color}2b)` }}
-              >
-                {shot ? (
-                  <img className="bm-cover-shot" src={`cover://${shot}`} alt="" draggable={false} />
-                ) : link.icon ? (
-                  <img src={link.icon} alt="" className="bm-cover-icon" />
-                ) : (
-                  <span className="bm-cover-letter" style={{ background: color }}>
-                    {(link.title || host).trim().charAt(0).toUpperCase()}
-                  </span>
-                )}
-                <span className="bm-cover-type">URL</span>
-                {/* 预览缓存标记：绿点=已生成网页截图缓存；灰点=未缓存（后台捕获中或失败） */}
-                <span
-                  className={`bm-cover-cache ${shot ? 'ok' : ''}`}
-                  title={shot ? '网页预览已缓存' : '预览未缓存（后台捕获中或失败，可点刷新重试）'}
-                />
-                {link.ai_category && <span className="bm-cover-ai">{link.ai_category.split(' > ')[0]}</span>}
-                <span className="bm-cover-actions">
-                  <button className="bm-cover-btn" title="在浏览器中打开" {...pressBtn((e) => { e.stopPropagation(); openInBrowser(link.url) })}>
-                    <Icon name="external" size={12} />
-                  </button>
-                  <button className="bm-cover-btn" title="重新获取网页预览" {...pressBtn((e) => { e.stopPropagation(); void window.capybara.invoke('bookmarks:thumbRefresh', link.url) })}>
-                    <Icon name="refresh" size={12} />
-                  </button>
-                  {confirmDel === link.id ? (
-                    <span className="bm-del-confirm" onPointerDown={(e) => e.stopPropagation()}>
-                      <button className="bm-del-cancel" onPointerDown={(e) => { e.stopPropagation(); e.preventDefault(); setConfirmDel(null) }}>取消</button>
-                      <button className="bm-del-ok" onPointerDown={(e) => { e.stopPropagation(); e.preventDefault(); void deleteBookmarkLink(link.id); setConfirmDel(null) }}>删除</button>
-                    </span>
-                  ) : (
-                    <button className="bm-cover-btn danger" title="删除" {...pressBtn((e) => { e.stopPropagation(); setConfirmDel(link.id) })}>
-                      <Icon name="trash" size={12} />
-                    </button>
-                  )}
-                </span>
-              </div>
-              <span className="bm-cover-name">{link.title}</span>
-              <span className="bm-cover-domain">{host}</span>
-            </div>
-          )
-      })}
-    </>
-  )
-}
+// Keep temporary navigation state only for this renderer's lifetime.
+let resume = { id: 0, top: 0, query: '', preview: false }
+const sorts = { new: '按收藏时间', old: '最早收藏', name: '按名称', domain: '按域名' }
+const first = (site?: Website) => site?.id ?? 0
 
 export function BookmarkView() {
-  const {
-    bookmarkTree, bookmarkLoading, activeBookmarkFolderId,
-    setBookmarkFolder,
-    renameBookmarkFolder, deleteBookmarkFolder,
-    openInBrowser, showToast,
-  } = useStore()
+  const { bookmarkTree, bookmarkTarget, bookmarkLoading, loadBookmarkTree, openBoard, showToast, openSettings } = useStore()
+  const { sites, folders } = useMemo(() => indexWebsites(bookmarkTree), [bookmarkTree])
+  const [pref, setPref] = useState(initial)
+  const update = (patch: Partial<Preferences>) => setPref(old => ({ ...old, ...patch }))
+  const { scope, sort, recursive, galleries } = pref
+  const folder = typeof scope === 'number' ? folders.get(scope) : undefined
+  const root = folders.get(1)
+  const initialized = useRef(false)
+  useEffect(() => {
+    if (!root?.linkCount || initialized.current) return
+    initialized.current = true
+    if (!localStorage.getItem(storage + ':opened')) {
+      const only = root.children.length === 1 && root.children[0]
+      if (only && !root.links.length) update({ expanded: [only.folder.id] })
+      localStorage.setItem(storage + ':opened', '1')
+    }
+  }, [root])
+  const [query, setQuery] = useState(resume.query)
+  const [active, setActive] = useState(resume.id)
+  const [picked, setPicked] = useState<number[]>([])
+  const [look, setLook] = useState(resume.preview)
+  const [popup, setPopup] = useState<Popup>()
+  const [action, setAction] = useState<Action>()
+  const [drawer, setDrawer] = useState(false)
+  const [top, setTop] = useState(resume.top)
+  const [size, setSize] = useState({ w: 0, h: 0, area: 0 })
+  const area = useRef<HTMLDivElement>(null)
+  const list = useRef<HTMLDivElement>(null)
+  const input = useRef<HTMLInputElement>(null)
+  const reveal = useRef(resume.preview)
+  const beforeSearch = useRef({ id: 0, top: 0 })
+  const anchor = useRef(0)
+  const matches = useMemo(() => websiteResults(sites, scope, query, sort, recursive), [sites, scope, query, sort, recursive])
+  const [onlyShots, setOnlyShots] = useState(false)
+  const urls = useMemo(() => {
+    if (galleries[scope]) return matches.map(s => s.url)
+    const current = look && matches.find(s => s.id === active)
+    return current ? [current.url] : []
+  }, [galleries, scope, matches, look, active])
+  const media = useCovers(urls)
+  const withShots = useMemo(() => matches.filter(s => media.covers[s.url]), [matches, media.covers])
+  const rows = onlyShots ? withShots : matches
+  const index = useMemo(() => rows.findIndex(s => s.id === active), [rows, active])
+  const selected = rows[index]
+  const preview = look && !!selected
+  const gallery = !!galleries[scope] && !preview
+  const sidebar = !preview && ((!pref.collapsed && !gallery && size.area >= 1040) || drawer)
+  const overlay = sidebar && (gallery || pref.collapsed || size.area < 1040)
+  const groups = scope === 'all' && gallery
+    ? root?.children.length === 1 && !root.links.length ? root.children[0].children : root?.children
+    : folder?.children
+  const columns = gallery ? Math.min(5, Math.max(2, Math.floor((size.w + 16) / 256))) : 1
+  // Sparse caches should not turn hundreds of links into empty screenshot frames.
+  const compact = gallery && !onlyShots && withShots.length * 4 < Math.max(rows.length, 1)
+  const step = compact ? 118 : gallery ? Math.ceil((size.w - (columns - 1) * 16) / columns * 9 / 16) + 82 : 56
+  const start = Math.max(0, Math.floor(top / step) - 3) * columns
+  const end = (Math.ceil((top + size.h) / step) + 3) * columns
+  const visible = rows.slice(start, end)
+  const selection = useMemo(() => {
+    const ids = new Set(picked)
+    return rows.filter(s => ids.has(s.id))
+  }, [rows, picked])
+  const multi = selection.length > 1
+  const title = typeof scope === 'number' ? scope === 1 ? '收藏夹本层' : folder?.folder.title : titles[scope]
 
-  // 树状展开/收起状态管理（持久化；无持久化状态时首次加载后默认展开顶层节点）
-  const [savedExpanded] = useState(() => loadExpandedIds())
-  const hasSavedRef = useRef(savedExpanded != null)
-  const touchedRef = useRef(false)
-  const [expandedIds, setExpandedIds] = useState<Set<number>>(() => savedExpanded ?? new Set())
-
-  const onToggle = useCallback((id: number) => {
-    touchedRef.current = true
-    setExpandedIds((prev) => {
-      const next = new Set(prev)
-      if (next.has(id)) next.delete(id)
-      else next.add(id)
-      saveExpandedIds(next)
-      return next
+  useLayoutEffect(() => {
+    const observer = new ResizeObserver(() => {
+      const el = list.current!
+      setSize({ w: el.clientWidth, h: el.clientHeight, area: area.current!.clientWidth })
     })
+    observer.observe(list.current!)
+    observer.observe(area.current!)
+    return () => observer.disconnect()
   }, [])
+  useEffect(() => {
+    localStorage.setItem(storage, JSON.stringify(pref))
+  }, [pref])
+  useEffect(() => {
+    if (typeof scope === 'number' && root && !folder) update({ scope: 'all' })
+  }, [scope, root, folder])
+  useEffect(() => {
+    if (!bookmarkTree.length && !bookmarkLoading) void loadBookmarkTree().catch(report)
+  }, [])
+  useLayoutEffect(() => {
+    resume = { id: active, query, top, preview: look }
+  }, [active, query, top, look])
 
-  // 全部展开/收起
-  const [allExpanded, setAllExpanded] = useState(false)
-  const toggleAll = useCallback(() => {
-    touchedRef.current = true
-    if (allExpanded) {
-      setExpandedIds(new Set())
-      saveExpandedIds(new Set())
-      setAllExpanded(false)
-    } else {
-      const all = new Set<number>()
-      const walk = (nodes: BookmarkTreeNode[]) => {
-        for (const n of nodes) {
-          if (n.children.length > 0 || n.links.length > 0) {
-            all.add(n.folder.id)
-            walk(n.children)
-          }
-        }
+  function scroll(y: number) {
+    if (list.current) list.current.scrollTop = y
+    setTop(list.current?.scrollTop ?? 0)
+  }
+  function focus() { list.current?.focus({ preventScroll: true }) }
+  function highlight(id: number, ensure = true) {
+    anchor.current = id
+    setActive(id)
+    setPicked(id ? [id] : [])
+    reveal.current = ensure
+  }
+  function navigate(to: Scope, keepQuery = false) {
+    const path = typeof to === 'number' ? folders.get(to)?.ancestors.slice(0, -1) : []
+    setOnlyShots(false)
+    update({ scope: to, recursive: to !== 1, expanded: [...new Set([...pref.expanded, ...(path ?? [])])] })
+    if (!keepQuery) setQuery('')
+    beforeSearch.current = { id: 0, top: 0 }
+    setDrawer(false)
+    setLook(false)
+    highlight(0, false)
+    scroll(0)
+    focus()
+  }
+  useLayoutEffect(() => {
+    if (!bookmarkTarget || !root) return
+    navigate('all')
+    highlight(bookmarkTarget)
+    useStore.setState({ bookmarkTarget: null })
+  }, [bookmarkTarget, root])
+
+  const previous = useRef<{ rows: Website[]; cols: number; step: number; top: number }>()
+  useLayoutEffect(() => {
+    if (!size.w || !size.h || !root) return
+    const old = previous.current
+    const el = list.current!
+    const offset = Math.floor(index / columns) * step
+    let y = el.scrollTop
+    if (!old) y = top
+    if (old && old.rows === rows && (old.step !== step || old.cols !== columns)) {
+      // Use a visible selection, otherwise the first visible record, as the scroll anchor.
+      const oldIndex = old.rows.findIndex(s => s.id === active)
+      const oldY = Math.floor(oldIndex / old.cols) * old.step
+      const useSelection = oldIndex >= 0 && oldY >= old.top && oldY < old.top + size.h
+      const from = useSelection ? oldIndex : Math.floor(old.top / old.step) * old.cols
+      const to = rows.findIndex(s => s.id === old.rows[from]?.id)
+      if (to >= 0) y = Math.floor(to / columns) * step - (Math.floor(from / old.cols) * old.step - old.top)
+    }
+    if (reveal.current && index >= 0) {
+      if (offset < y) y = offset
+      else if (offset + step > y + size.h) y = offset + step - size.h
+      reveal.current = false
+    }
+    if (old && old.rows !== rows && active && index < 0 && !query) {
+      const former = old.rows.findIndex(s => s.id === active)
+      highlight(first(rows[Math.min(former, rows.length - 1)]), false)
+      if (!rows.length) setLook(false)
+    }
+    el.scrollTop = Math.max(0, y)
+    if (top !== el.scrollTop) setTop(el.scrollTop)
+    previous.current = { rows, cols: columns, step, top: el.scrollTop }
+  }, [rows, size, columns, step, index, top, active, root, preview, query])
+  const firstVisible = Math.floor(top / step) * columns
+  const lastVisible = Math.ceil((top + size.h) / step) * columns
+  const previewUrl = preview ? selected.url : null
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      const urls = previewUrl ? [previewUrl] : gallery ? rows.slice(firstVisible, lastVisible).map(site => site.url) : []
+      void invoke('bookmarks:prioritize', urls)
+    }, 180)
+    return () => clearTimeout(timer)
+  }, [previewUrl, gallery, rows, firstVisible, lastVisible])
+  useEffect(() => () => { void invoke('bookmarks:prioritize', []) }, [])
+
+  function search(value: string) {
+    if (!query && value) beforeSearch.current = { id: active, top }
+    setOnlyShots(false)
+    setQuery(value)
+    highlight(value ? 0 : beforeSearch.current.id, false)
+    if (!value) {
+      const saved = beforeSearch.current
+      requestAnimationFrame(() => scroll(saved.top))
+    } else scroll(0)
+    setLook(false)
+  }
+
+  function report(e: unknown) {
+    showToast((e as Error).message?.split('Error: ').pop() || '操作失败，请重试')
+  }
+  async function edit(items: Website[], op: 'pin' | 'unpin') {
+    try {
+      await invoke('bookmarks:edit', items.map(s => s.id), op)
+      await loadBookmarkTree()
+      setPicked([])
+    } catch (e) { report(e) }
+  }
+  function open(site: Website) {
+    void invoke('bookmarks:open', site.id).then(loadBookmarkTree).catch(report)
+  }
+  function copy(site: Website) {
+    void navigator.clipboard.writeText(site.url).then(() => showToast('网址已复制')).catch(report)
+  }
+  function saved(result: Parameters<React.ComponentProps<typeof WebsiteDialog>['onSaved']>[0]) {
+    setAction(undefined)
+    if (result.target) useStore.setState({ bookmarkTarget: result.target })
+    if (result.folder != null) navigate(result.folder > 1 ? result.folder : 'all')
+    if (result.board) void openBoard(result.board, result.first).catch(report)
+    if (result.undo) {
+      const toastAction = { label: '撤销', onClick: () => {
+        void invoke('bookmarks:undo', result.undo).then(loadBookmarkTree).then(() => showToast('已恢复收藏')).catch(report)
+      } }
+      useStore.setState({ toast: '已从网站收藏夹移除', toastAction })
+      setTimeout(() => {
+        if (useStore.getState().toastAction === toastAction) useStore.setState({ toast: '', toastAction: null })
+      }, 9000)
+    }
+    setPicked([])
+    focus()
+  }
+  function go(i: number, extend = false) {
+    const item = rows[i]
+    if (!item) return
+    if (extend) {
+      const origin = Math.max(0, rows.findIndex(s => s.id === (anchor.current || active)))
+      if (!anchor.current) anchor.current = rows[origin].id
+      setPicked(rows.slice(Math.min(i, origin), Math.max(i, origin) + 1).map(s => s.id))
+      setActive(item.id)
+      reveal.current = true
+    } else highlight(item.id)
+    focus()
+  }
+  function toggleLook(site: Website) {
+    highlight(site.id)
+    setLook(true)
+    setDrawer(false)
+    focus()
+  }
+  function closeLook() { setLook(false); reveal.current = true; focus() }
+  function point(e: React.MouseEvent): Popup {
+    e.preventDefault()
+    e.stopPropagation()
+    const rect = e.currentTarget.getBoundingClientRect()
+    return e.type === 'contextmenu' ? { x: e.clientX, y: e.clientY } : { x: rect.right - 176, y: rect.bottom + 4 }
+  }
+  function siteMenu(site: Website, at: Popup) {
+    if (!picked.includes(site.id)) highlight(site.id, false)
+    setPopup({ ...at, site })
+  }
+
+  useEffect(() => {
+    const keys = (e: KeyboardEvent) => {
+      const state = useStore.getState()
+      if (e.isComposing || e.defaultPrevented || state.settingsOpen || state.quickAddOpen || state.cmdkOpen || document.querySelector('dialog:modal')) return
+      const mod = e.metaKey || e.ctrlKey
+      if (mod && e.key.toLowerCase() === 'f') {
+        e.preventDefault(); input.current?.select(); return
       }
-      walk(bookmarkTree)
-      setExpandedIds(all)
-      saveExpandedIds(all)
-      setAllExpanded(true)
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        if (drawer) setDrawer(false)
+        else if (preview) closeLook()
+        else if (multi) setPicked([])
+        else if (query) search('')
+        else highlight(0, false)
+        focus()
+        return
+      }
+      if ((e.target as HTMLElement).closest('input,select,textarea,[contenteditable]')) return
+      if ((e.target as HTMLElement).closest('button') && !(preview && ['ArrowUp', 'ArrowDown'].includes(e.key))) return
+      if (mod && e.key === 'c' && window.getSelection()?.toString()) return
+      const delta: Record<string, number> = { ArrowDown: columns, ArrowUp: -columns, ArrowRight: 1, ArrowLeft: -1 }
+      if (mod && e.key.toLowerCase() === 'a') {
+        setPicked(rows.map(s => s.id))
+        if (!selected) setActive(first(rows[0]))
+      } else if (mod && e.key === 'c' && selected) copy(selected)
+      else if (mod) return
+      else if (e.key in delta) {
+        go(Math.max(0, Math.min(rows.length - 1, index < 0 ? 0 : index + delta[e.key])), e.shiftKey)
+      } else if (e.key === 'Enter' && selected) open(selected)
+      else if (e.key === ' ' && (selected || rows[0])) {
+        if (!e.repeat) preview ? closeLook() : toggleLook(selected || rows[0])
+      } else if (e.key === 'Backspace' && selected) setAction({ type: 'delete', sites: multi ? selection : [selected] })
+      else if ((e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) && selected) {
+        const rect = document.getElementById('website-' + active)?.getBoundingClientRect()
+        siteMenu(selected, { x: rect?.left ?? 100, y: rect?.bottom ?? 100 })
+      } else return
+      e.preventDefault()
     }
-  }, [allExpanded, bookmarkTree])
+    window.addEventListener('keydown', keys, true)
+    return () => window.removeEventListener('keydown', keys, true)
+  })
 
-  // 树首次加载后：无持久化状态且用户未手动展开/收起过时，
-  // 默认展开顶层节点（VS Code 资源管理器初始视野）；之后完全尊重用户状态
-  useEffect(() => {
-    if (bookmarkTree.length === 0 || hasSavedRef.current || touchedRef.current) return
-    setExpandedIds((prev) => {
-      if (prev.size > 0) return prev
-      const init = new Set<number>()
-      bookmarkTree.forEach((n) => { if (n.children.length > 0 || n.links.length > 0) init.add(n.folder.id) })
-      hasSavedRef.current = true
-      saveExpandedIds(init)
-      return init
-    })
-  }, [bookmarkTree])
+  const context = popup?.site
+  const batch = context && multi && picked.includes(context.id) ? selection : context ? [context] : []
+  const dir = popup?.folder
+  const allPinned = batch.every(l => l.pinned)
+  const expanded = !gallery && !preview && !pref.collapsed && size.area >= 1040
+  const emptySearch = query.trim() && !rows.length && scope !== 'all' ? websiteResults(sites, 'all', query, sort).length : 0
+  const { paused, pending, deferred, offline } = media.status
+  const progress = paused ? '继续生成预览' : offline ? '离线等待' :
+    pending ? '自动预览 · 剩余 ' + pending : '稍后重试 · ' + deferred
+  const toggleLabel = paused ? '继续自动生成预览' : '暂停自动生成预览'
+  const add = () => { if (root) setAction({ type: 'add', folder: folder ?? root }) }
+  const newFolder = () => { if (root) setAction({ type: 'new', folder: folder ?? root }) }
 
-  // 首次进入时加载树
-  useEffect(() => {
-    if (bookmarkTree.length === 0) {
-      void useStore.getState().loadBookmarkTree()
-    }
-  }, [bookmarkTree.length])
-
-  // 默认选中根节点（第一个节点）
-  useEffect(() => {
-    if (bookmarkTree.length > 0 && activeBookmarkFolderId == null) {
-      setBookmarkFolder(bookmarkTree[0].folder.id)
-    }
-  }, [bookmarkTree, activeBookmarkFolderId, setBookmarkFolder])
-
-  // 当前选中文件夹的面包屑路径（末项为当前节点）
-  const currentPath = useMemo(() => {
-    if (activeBookmarkFolderId == null) return null
-    return findFolderPath(bookmarkTree, activeBookmarkFolderId)
-  }, [bookmarkTree, activeBookmarkFolderId])
-  const currentNode = currentPath ? currentPath[currentPath.length - 1] : null
-
-  // 网页缩略图缓存（url → cover 相对路径）：切换文件夹时批量查缓存，并订阅主进程捕获完成推送
-  const [thumbs, setThumbs] = useState<Record<string, string>>({})
-  useEffect(() => window.capybara.onBookmarkThumb(({ url, rel }) => {
-    // 带时间戳 query：强制重捕后同名文件也让 <img> 重新拉取新字节
-    if (rel) setThumbs((prev) => ({ ...prev, [url]: `${rel}?ts=${Date.now()}` }))
-  }), [])
-  useEffect(() => {
-    const urls = currentNode?.links.map((l) => l.url) ?? []
-    if (urls.length === 0) return
-    let alive = true
-    void window.capybara.invoke('bookmarks:thumbs', urls).then((m) => {
-      if (!alive) return
-      const map = m as Record<string, string | null>
-      setThumbs((prev) => {
-        let changed = false
-        const next = { ...prev }
-        for (const [u, rel] of Object.entries(map)) {
-          if (rel && next[u] !== rel) { next[u] = rel; changed = true }
-        }
-        return changed ? next : prev
-      })
-    })
-    return () => { alive = false }
-  }, [currentNode])
-
-  // 统计总数
-  const totalCount = useMemo(() => {
-    const count = (nodes: BookmarkTreeNode[]): number =>
-      nodes.reduce((sum, n) => sum + n.links.length + count(n.children), 0)
-    return count(bookmarkTree)
-  }, [bookmarkTree])
-
-  const treeW = 280
-  const treeStyle: CSSProperties = { width: treeW, flexShrink: 0 }
-
-  // 从指定文件夹（含子文件夹）中随机选一个链接并直接浏览器打开
-  const onRandomFolder = useCallback((folderId: number) => {
-    const node = findFolderNode(bookmarkTree, folderId)
-    if (!node) return
-    const allLinks: BookmarkLink[] = []
-    const collect = (n: BookmarkTreeNode) => {
-      allLinks.push(...n.links)
-      n.children.forEach(collect)
-    }
-    collect(node)
-    if (allLinks.length === 0) { showToast('此文件夹下暂无链接'); return }
-    const pick = allLinks[Math.floor(Math.random() * allLinks.length)]
-    openInBrowser(pick.url)
-  }, [bookmarkTree, openInBrowser, showToast])
-
-  return (
-    <div className="bm-view">
-      {/* 左栏：文件夹树 */}
-      <aside className="bm-tree-panel" style={treeStyle}>
-        <div className="bm-tree-head">
-          <span>收藏夹</span>
-          <span className="bm-total-count">{totalCount || ''}</span>
-          <button className="bm-toggle-all" title={allExpanded ? '全部收起' : '全部展开'} {...pressBtn(() => toggleAll())}>
-            <Icon name={allExpanded ? 'list' : 'rows'} size={12} />
-          </button>
+  return <div className={'web-library' + (preview ? ' looking' : '')} ref={area}>
+    {overlay && <div className="web-shade" onClick={() => setDrawer(false)} />}
+    {sidebar && <Directory scope={scope} folders={folders} change={navigate} width={pref.width}
+      resize={width => update({ width })} create={newFolder} expanded={pref.expanded} expand={ids => update({ expanded: ids })}
+      menu={(e, node) => setPopup({ ...point(e), folder: node })} />}
+    <main className="web-main">
+      <header className="web-toolbar">
+        <button aria-label="切换目录" title="切换目录" onClick={() => {
+          if (preview) {
+            closeLook()
+            if (galleries[scope] || size.area < 1040) setDrawer(true)
+            else update({ collapsed: false })
+            return
+          }
+          if (expanded) update({ collapsed: true })
+          else if (!gallery && size.area >= 1040) update({ collapsed: false })
+          else setDrawer(!drawer)
+        }}><Icon name={sidebar ? 'panelLeftClose' : 'panelLeftOpen'} /></button>
+        <h2 title={folder?.path}>{title}</h2><small>{rows.length}</small>
+        <div className="web-search">
+          <Icon name="search" size={15} />
+          <input ref={input} aria-label="搜索网站或域名" placeholder="搜索网站或域名" value={query} onChange={e => search(e.target.value)}
+            onKeyDown={e => {
+              if (e.nativeEvent.isComposing) return
+              if (e.key === 'ArrowDown' || e.key === 'Enter') { e.preventDefault(); go(0) }
+            }} />
+          {query && <button title="清空搜索" onClick={() => search('')}><Icon name="close" size={13} /></button>}
         </div>
-        <div className="bm-tree-body">
-          {bookmarkLoading && bookmarkTree.length === 0 ? (
-            <div className="bm-loading">加载中…</div>
-          ) : bookmarkTree.length === 0 ? (
-            <div className="bm-empty-tree">
-              <p>暂无收藏夹</p>
-              <p className="bm-empty-hint">请在「设置 → 浏览器收藏夹」导入 bookmarks.html</p>
-            </div>
-          ) : (
-            bookmarkTree.map((node) => (
-              <FolderNode
-                key={node.folder.id}
-                node={node}
-                activeFolderId={activeBookmarkFolderId}
-                onSelect={setBookmarkFolder}
-                onRename={renameBookmarkFolder}
-                onDelete={deleteBookmarkFolder}
-                expandedIds={expandedIds}
-                onToggle={onToggle}
-                onRandom={onRandomFolder}
-              />
-            ))
-          )}
-        </div>
-      </aside>
-
-      {/* 右栏：子文件夹 + 链接卡片网格 */}
-      <div className="bm-content">
-        {currentNode ? (
-          <div className="bm-folder-section">
-            <div className="bm-folder-header">
-              <div className="bm-crumb">
-                {currentPath?.map((n, i) => (
-                  <span key={n.folder.id} className="bm-crumb-item">
-                    {i > 0 && <Icon name="chevronRight" size={12} />}
-                    {i === currentPath.length - 1 ? (
-                      <span className="bm-crumb-current">{n.folder.title}</span>
-                    ) : (
-                      <button {...pressBtn(() => setBookmarkFolder(n.folder.id))}>{n.folder.title}</button>
-                    )}
-                  </span>
-                ))}
-              </div>
-              <span className="bm-folder-meta">
-                {currentNode.children.length > 0 && `${currentNode.children.length} 个子文件夹`}
-                {currentNode.children.length > 0 && currentNode.links.length > 0 && ' · '}
-                {currentNode.links.length > 0 && `${currentNode.links.length} 个链接`}
-              </span>
-            </div>
-            <div className="bm-folder-content">
-              <div className="bm-cover-grid">
-                {currentNode.children.map((n) => {
-                  const c = feedColor(n.folder.title)
-                  return (
-                    <div
-                      key={n.folder.id}
-                      className="bm-cover-card"
-                      role="button" tabIndex={0}
-                      title={n.folder.title}
-                      {...press(() => setBookmarkFolder(n.folder.id))}
-                      onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); setBookmarkFolder(n.folder.id) } }}
-                    >
-                      <div className="bm-cover-thumb" style={{ background: `linear-gradient(160deg, ${c}38, ${c}10 55%, ${c}26)` }}>
-                        <span className="bm-cover-folder"><Icon name="folder" size={42} /></span>
-                        <span className="bm-cover-count">{n.linkCount ?? n.links.length}</span>
-                      </div>
-                      <span className="bm-cover-name">{n.folder.title}</span>
-                      <span className="bm-cover-domain">
-                        {n.children.length > 0 && `${n.children.length} 个子文件夹 · `}
-                        {n.linkCount ?? n.links.length} 个链接
-                      </span>
-                    </div>
-                  )
-                })}
-                <LinkCards links={currentNode.links} thumbs={thumbs} />
-                {currentNode.children.length === 0 && currentNode.links.length === 0 && (
-                  <div className="bm-empty-folder">此文件夹为空</div>
-                )}
-              </div>
-            </div>
+        {!preview && <>
+          {scope !== 'recent' && <select aria-label="排序" value={sort} onChange={e => { update({ sort: e.target.value as Sort }); scroll(0); focus() }}>
+            {Object.entries(sorts).map(([id, label]) => <option key={id} value={id}>{label}</option>)}</select>}
+          <div className="web-mode">{[false, true].map(grid => <button key={String(grid)} aria-pressed={gallery === grid}
+            title={grid ? '图库' : '列表'} onClick={() => { update({ galleries: { ...galleries, [scope]: grid } }); setOnlyShots(false); setDrawer(false); reveal.current = true; focus() }}>
+            <Icon name={grid ? 'board' : 'list'} /></button>)}</div>
+        </>}
+        <button title="添加网站" onClick={add}><Icon name="plus" size={18} /></button>
+        <button title="收藏夹操作" onClick={e => setPopup(point(e))}><DotsThree size={21} weight="bold" /></button>
+      </header>
+      {multi ? <div className="web-strip">
+        <span>已选择 {selection.length} 项</span>
+        <button onClick={() => setAction({ type: 'move', sites: selection })}>移动</button>
+        <button onClick={() => setAction({ type: 'collect', sites: selection })}>收集到白板</button>
+        <button onClick={() => setAction({ type: 'delete', sites: selection })}>删除</button>
+        <button title="取消选择" onClick={() => setPicked([])}><Icon name="close" /></button>
+      </div> : !preview && (folder || gallery) && <div className="web-strip">
+        {folder && <button title="返回上级" onClick={() => navigate(folder.folder.parent_id > 1 ? folder.folder.parent_id : 'all')}><Icon name="arrowLeft" /></button>}
+        {!!folder?.children.length && scope !== 1 && <button className="web-scope" onClick={() => { update({ recursive: !recursive }); scroll(0); highlight(0) }}>
+          {recursive ? '含子目录' : '仅本层'}</button>}
+        {gallery && <div className="web-folders">
+          {groups?.slice(0, 5).map(n => <button key={n.folder.id} onClick={() => navigate(n.folder.id)}><Icon name="folder" size={14} />{n.folder.title}</button>)}
+          {!!groups?.length && <button onClick={e => setPopup({ ...point(e), more: true })}>更多<Icon name="chevronDown" size={13} /></button>}
+        </div>}
+        {!gallery && <div className="web-folders">
+          <button onClick={() => navigate('all')}>全部网站</button>
+          {folder?.ancestors.filter(id => id !== 1).map(id => <button key={id} onClick={() => navigate(id)}>
+            <Icon name="chevronRight" size={13} />{folders.get(id)?.folder.title}</button>)}
+        </div>}
+        {gallery && (onlyShots || withShots.length > 0) && <button aria-pressed={onlyShots} className="web-scope"
+          onClick={() => { setOnlyShots(!onlyShots); scroll(0); highlight(0); focus() }}>
+          {onlyShots ? '查看全部' : '仅看截图 · ' + withShots.length}</button>}
+        {gallery && (paused || pending > 0 || deferred > 0) && <button onClick={media.togglePause}
+          aria-label={toggleLabel} title={toggleLabel + '（全部网站） · 等待 ' + pending + ' · 稍后重试 ' + deferred}>
+          {paused ? <Play size={14} /> : <Pause size={14} />}{progress}</button>}
+      </div>}
+      {!gallery && !preview && <div className="web-head"><span>网站</span><span>所在文件夹</span><span>{scope === 'recent' ? '打开时间' : '收藏时间'}</span></div>}
+      <div className={'web-results' + (gallery ? compact ? ' grid compact' : ' grid' : '')} ref={list} tabIndex={0} role="listbox" aria-label="网站列表"
+        aria-multiselectable aria-activedescendant={selected && index >= start && index < end ? 'website-' + active : undefined}
+        onScroll={e => setTop(e.currentTarget.scrollTop)}>
+        {rows.length ? <div style={{ height: Math.ceil(rows.length / columns) * step, position: 'relative' }}>
+          <div className="web-window" style={{ top: Math.floor(start / columns) * step, gridTemplateColumns: `repeat(${columns},minmax(0,1fr))`, gridAutoRows: step }}>
+            {visible.map((s, i) => <SiteEntry key={s.id} site={s} selected={multi ? picked.includes(s.id) : active === s.id}
+              multi={multi} gallery={gallery} recent={scope === 'recent'} shot={media.covers[s.url]}
+              menu={e => siteMenu(s, point(e))} open={() => open(s)} preview={() => toggleLook(s)}
+              folder={() => { navigate(s.folder_id); highlight(s.id) }}
+              pick={e => {
+                if (e.metaKey || e.ctrlKey) {
+                  const ids = picked.length ? picked : active ? [active] : []
+                  const next = ids.includes(s.id) ? ids.filter(n => n !== s.id) : [...ids, s.id]
+                  setPicked(next)
+                  setActive(next.at(-1) ?? 0)
+                  anchor.current = next.at(-1) ?? 0
+                  focus()
+                } else go(start + i, e.shiftKey)
+              }} />)}
           </div>
-        ) : (
-          <div className="bm-placeholder">
-            <div className="bm-placeholder-icon"><Icon name="bookmark" size={48} /></div>
-            <p>选择一个文件夹查看书签</p>
-          </div>
-        )}
+        </div> : <div className="web-empty">
+          <Icon name={query ? 'search' : 'bookmark'} size={32} />
+          <h2>{bookmarkLoading ? '正在读取收藏…' : !sites.length ? '开始收藏网站' : query ? '没有匹配的网站' :
+            scope === 'pins' ? '还没有置顶网站' : scope === 'recent' ? '还没有打开记录' : '此处暂无网站'}</h2>
+          {!bookmarkLoading && <div>
+            {emptySearch > 0 && <button onClick={() => navigate('all', true)}>在全部网站查看 {emptySearch} 条结果</button>}
+            {query ? <button onClick={() => search('')}>清空搜索</button> : <>
+              {!sites.length && <button className="primary" onClick={() => setAction({ type: 'import' })}>从浏览器或 HTML 导入</button>}
+              {(scope === 'pins' || scope === 'recent') && <button onClick={() => navigate('all')}>查看全部网站</button>}
+              <button onClick={add}>添加网站</button>
+            </>}
+          </div>}
+        </div>}
       </div>
-    </div>
-  )
+    </main>
+    {preview && <QuickLook site={selected} media={media} index={index} count={rows.length} close={closeLook}
+      go={go} open={() => open(selected)} copy={() => copy(selected)} collect={() => setAction({ type: 'collect', sites: [selected] })} />}
+    {popup && <Menu x={popup.x} y={popup.y} close={() => setPopup(undefined)}>
+      {context ? <>
+        <button onClick={() => toggleLook(context)}><Icon name="eye" />快速预览</button>
+        <button onClick={() => open(context)}><Icon name="external" />打开网站</button>
+        <button onClick={() => copy(context)}><Copy size={16} />复制网址</button>
+        <button onClick={() => void edit(batch, allPinned ? 'unpin' : 'pin')}><PushPin size={16} />{allPinned ? '取消置顶' : '置顶'}</button>
+        <button onClick={() => setAction({ type: 'collect', sites: batch })}><Icon name="board" />收集到白板</button>
+        <button onClick={() => setAction({ type: 'move', sites: batch })}><Icon name="folder" />移动到…</button>
+        <button className="danger" onClick={() => setAction({ type: 'delete', sites: batch })}><Icon name="trash" />删除</button>
+      </> : dir ? <>
+        <button onClick={() => setAction({ type: 'add', folder: dir })}><Icon name="plus" />添加网站</button>
+        <button onClick={() => setAction({ type: 'new', folder: dir })}><Icon name="folder" />新建子文件夹</button>
+        <button onClick={() => setAction({ type: 'rename', folder: dir })}><Icon name="edit" />重命名</button>
+        <button disabled={!dir.linkCount} onClick={() => {
+          const items = websiteResults(sites, dir.folder.id, '', 'new')
+          if (items.length) open(items[Math.floor(Math.random() * items.length)])
+        }}><Icon name="shuffle" />随机打开</button>
+        <button className="danger" onClick={() => setAction({ type: 'removeFolder', folder: dir })}><Icon name="trash" />删除文件夹</button>
+      </> : popup.more ? groups?.map(n => <button key={n.folder.id} onClick={() => navigate(n.folder.id)}><Icon name="folder" />{n.folder.title}</button>) : <>
+        <button onClick={add}><Icon name="plus" />添加网站</button>
+        <button onClick={newFolder}><Icon name="folder" />新建文件夹</button>
+        <button onClick={() => setAction({ type: 'import' })}><Icon name="upload" />导入网站…</button>
+        <button onClick={media.togglePause}>{paused ? <Play /> : <Pause />}{toggleLabel}</button>
+        {scope === 'recent' && <button onClick={() => setAction({ type: 'clear' })}><Icon name="trash" />清空最近打开</button>}
+        <button onClick={() => openSettings('bookmarks')}><Icon name="settings" />导入与 AI 分类</button>
+      </>}
+    </Menu>}
+    {action && <WebsiteDialog folders={folders} action={action} close={() => setAction(undefined)} onSaved={saved} />}
+  </div>
 }
