@@ -9,6 +9,7 @@ export function XNativePost({ url, onEscape }: { url: string; onEscape: () => vo
   useLayoutEffect(() => {
     const element = frame.current
     if (!element) return
+    if (failed) return
     const token = crypto.randomUUID()
     const off = window.capybara.onXOriginalEvent((id, didFail) => {
       if (id !== token) return
@@ -23,7 +24,7 @@ export function XNativePost({ url, onEscape }: { url: string; onEscape: () => vo
       }
       if (bounds.width <= 0 || bounds.height <= 0) return
       void window.capybara.invoke('x-browser:showOriginal', url, token, bounds)
-        .then((shown) => setFailed(!shown)).catch(() => setFailed(true))
+        .then((shown) => { if (!shown) setFailed(true) }).catch(() => setFailed(true))
     }
     const observer = new ResizeObserver(sync)
     observer.observe(element)
@@ -35,9 +36,10 @@ export function XNativePost({ url, onEscape }: { url: string; onEscape: () => vo
       window.removeEventListener('resize', sync)
       void window.capybara.invoke('x-browser:closeOriginal', token).catch(() => {})
     }
-  }, [url])
+  }, [url, failed])
 
   return <div className="x-native-post-frame" ref={frame}>
-    <p role="status">{failed ? '无法加载 X 原帖，请返回快速预览。' : '正在打开 X 原帖…'}</p>
+    <p role="status">{failed ? '原帖暂时无法加载，可以重试或切换到快速预览。' : '正在打开 X 原帖…'}</p>
+    {failed && <button type="button" className="xhub-btn" onClick={() => setFailed(false)}>重新加载</button>}
   </div>
 }

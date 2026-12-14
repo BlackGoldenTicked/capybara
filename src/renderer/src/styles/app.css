@@ -5887,7 +5887,7 @@ html[data-reading-theme] .reader-progress-fill { background: var(--rt-link); }
 .x-photo-stage button:disabled { opacity: .35; cursor: default; }
 
 .x-native-post {
-  width: min(1100px, calc(100vw - 48px));
+  width: min(740px, calc(100vw - 48px));
   height: calc(100dvh - 48px);
   overflow: hidden;
 }
@@ -5895,8 +5895,13 @@ html[data-reading-theme] .reader-progress-fill { background: var(--rt-link); }
 .x-native-post-layout > header {
   display: flex;
   align-items: center;
-  justify-content: space-between;
+  gap: 8px;
   padding: 8px 12px;
   border-bottom: 1px solid var(--color-border-tertiary);
+}
+.x-native-post-layout > header h2 {
+  margin: 0 auto 0 4px;
+  font-size: 15px;
+  font-weight: 600;
 }
 .x-native-post-frame { display: grid; place-content: center; color: var(--color-text-secondary); }

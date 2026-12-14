@@ -17,6 +17,7 @@ export default defineConfig({
       lib: {
         entry: {
           index: resolve(__dirname, 'src/preload/index.ts'),
+          'x-original': resolve(__dirname, 'src/preload/x-original.ts'),
           'x-timeline': resolve(__dirname, 'src/preload/x-timeline.ts')
         }
       }

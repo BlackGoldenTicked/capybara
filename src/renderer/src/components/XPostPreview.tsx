@@ -23,7 +23,7 @@ export function XPostPreview({ request, mutedAccounts, onClose, onMute, onCollec
   const dialog = useRef<HTMLDialogElement>(null)
   const closeButton = useRef<HTMLButtonElement>(null)
   const [detail, setDetail] = useState<XPostCapture>()
-  const [native, setNative] = useState(false)
+  const [native, setNative] = useState(request.kind === 'post')
   const [loading, setLoading] = useState(true)
   const [imageKey, setImageKey] = useState(request.kind === 'image' ? request.imageKey : '')
   const [mediaState, setMediaState] = useState<'display' | 'original' | 'failed'>('display')
@@ -163,6 +163,7 @@ export function XPostPreview({ request, mutedAccounts, onClose, onMute, onCollec
       {native ? (
         <div className="x-native-post-layout">
           <header>
+            <h2>原帖与回复</h2>
             <button type="button" className="xhub-btn" onClick={() => setNative(false)}>快速预览</button>
             <button type="button" className="xhub-btn" autoFocus ref={closeButton} onClick={onClose}>关闭</button>
           </header>
@@ -218,7 +219,7 @@ export function XPostPreview({ request, mutedAccounts, onClose, onMute, onCollec
           {notice && <p className="x-post-preview-status" role="status">{notice}</p>}
           <footer>
             <button type="button" className="xhub-btn" disabled={!!action}
-              onClick={() => setNative(true)}>评论与互动</button>
+              onClick={() => setNative(true)}>查看原帖</button>
             {post?.handle && <>
               <button type="button" className="xhub-btn" disabled={!!action}
                 onClick={() => void perform('mute', () => onMute(post.handle, !muted))}>{muted ? '取消本地屏蔽' : '在 Capybara 屏蔽'}</button>

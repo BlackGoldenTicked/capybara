@@ -73,7 +73,25 @@ function tweet(id) {
 }
 async function route(request) {
  const url=new URL(request.url)
- if(url.hostname==='x.com' && url.pathname.includes('/status/'))statusLoads++
+ if(url.hostname==='x.com' && url.pathname.includes('/status/')){
+   statusLoads++
+   const id=url.pathname.split('/').pop()
+   const body=`<!doctype html><style>
+     body{margin:0} .shell{display:grid;grid-template-columns:72px 600px;justify-content:center}
+     .columns{display:grid;grid-template-columns:600px 320px}
+     main{box-sizing:border-box;width:600px;border-inline:1px solid} .sticky{position:sticky;top:0}
+     #floats{position:fixed;bottom:20px;right:20px} section{min-height:1900px}
+     </style><div class="shell"><div><nav><a href="/home">Home</a></nav></div>
+     <div class="columns"><main><div><div class="sticky"><button>Back</button>Post</div>
+     <h1 hidden>Conversation</h1><section><article id="detail"><a href="/fixture/status/${id}"><time>now</time></a>
+     <p data-testid="tweetText">Full post ${id}</p><button aria-label="Ask Grok">Grok</button>
+     <button id="respond">Reply</button></article><article id="reply">Native reply</article></section>
+     </div></main><aside><form role="search">Search</form></aside></div></div>
+     <div id="floats"><button aria-label="Grok">Grok</button><button aria-label="聊天">Chat</button></div>
+     <dialog>Native dialog</dialog>
+     <script>document.querySelector('#respond').onclick=()=>document.querySelector('dialog').showModal()</script>`
+   return new Response(body,{headers:{'content-type':'text/html; charset=utf-8'}})
+ }
  if(url.pathname.includes('/missing'))return new Response('missing',{status:404})
  if(url.hostname==='video.twimg.com')return new Response('fixture mp4 bytes',{headers:{'content-type':'video/mp4'}})
  if(url.hostname==='pbs.twimg.com' && url.pathname.endsWith('.mp3'))return new Response('fixture audio bytes')
@@ -640,8 +658,24 @@ app.whenReady().then(async()=>{
  assert.equal(statusLoads,0,'opening a gallery never spins up a hidden X detail page')
  for(const type of ['mouseDown','mouseUp'])host.sendInputEvent({type,x:point.x,y:point.y,button:'left',clickCount:1})
  const original=await until(()=>win.contentView.children.find(child=>child!==view&&child.webContents?.getURL().includes('/status/180')),'opens matching native post')
- assert.ok(original.getBounds().height>100)
+ async function verifyOriginal(child,id){
+   const page=child.webContents
+   await until(()=>child.getVisible() && page.executeJavaScript('!!document.querySelector("#reply")'),'native post and replies')
+   const shape=await page.executeJavaScript(`(()=>{
+     const main=document.querySelector("main")
+     const hidden=[...document.querySelectorAll("nav,aside,form,#floats,.sticky,[aria-label*=Grok]")].every(e=>!e.getClientRects().length)
+     return [main.offsetWidth===innerWidth,main.offsetLeft,parseFloat(getComputedStyle(main).borderLeftWidth),hidden,document.querySelector("#reply").offsetWidth>0,document.querySelector("article p").textContent]
+   })()`)
+   assert.deepEqual(shape,[true,0,0,true,true,'Full post '+id])
+   assert.ok(child.getBounds().height>100)
+   assert.equal(child.getBounds().width,await inHost("document.querySelector('.x-native-post-frame').clientWidth"))
+ }
+ await verifyOriginal(original,180)
  original.webContents.focus()
+ await original.webContents.executeJavaScript("document.querySelector('#respond').click()")
+ escape(original.webContents)
+ await until(()=>original.webContents.executeJavaScript("!document.querySelector('dialog').open"),'native dialog gets Escape first')
+ assert.ok(await inHost("!!document.querySelector('.x-native-post:modal')"))
  escape(original.webContents)
  await until(()=>inHost("!document.querySelector('.x-post-preview')"),'Escape closes focused original')
  await until(async()=>(await inspect()).visible.includes('tweet-180'),'reading position after closing')
@@ -653,9 +687,23 @@ app.whenReady().then(async()=>{
  }
  await center(quote)
  await click(quote+' .body')
- await until(()=>inHost("document.querySelector('.x-post-preview-text')?.textContent.includes('7180')"),'quoted body opens quote')
+ const quotedView=await until(()=>win.contentView.children.find(child=>child!==view&&child.webContents?.getURL().includes('/status/7180')),'quoted body opens native quote')
+ await verifyOriginal(quotedView,7180)
+ assert.equal(statusLoads,2,'one post page per open, no duplicate background extraction')
+ for(const type of ['mouseDown','mouseUp'])host.sendInputEvent({type,x:35,y:300,button:'left',clickCount:1})
+ await until(()=>inHost("!document.querySelector('.x-post-preview')"),'click outside dismisses quote')
+ await until(()=>!win.contentView.children.includes(quotedView),'native child removed')
+ await center('[data-key="tweet-180"] [data-focus="open"]')
+ await click('[data-key="tweet-180"] [data-focus="open"]')
+ const direct=await until(()=>win.contentView.children.find(child=>child!==view&&child.webContents?.getURL().includes('/status/180')),'direct original button')
+ await verifyOriginal(direct,180)
+ assert.equal(statusLoads,3)
+ await inHost("document.querySelector('.x-native-post-layout header button').click()")
+ await until(()=>inHost("!!document.querySelector('.x-post-preview-text')"),'optional quick preview still available')
+ await until(()=>!win.contentView.children.includes(direct),'no native overlay on quick view')
  escape(host)
- await until(()=>inHost("!document.querySelector('.x-post-preview')"),'quoted post dismissed')
+ await until(()=>inHost("!document.querySelector('.x-post-preview')"),'quick preview closed')
+ console.log('PASS native original from card, quote and gallery, full-width replies, hidden chrome, nested Escape and backdrop')
  await center(quote)
  await click(quote+' .asset:nth-child(2)')
  await until(()=>inHost("document.querySelector('.x-photo-stage img')?.src.includes('/quote2?')"),'quote image 2 despite shared media keys')

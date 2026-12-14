@@ -1,4 +1,5 @@
 import { BrowserWindow, WebContentsView, type WebContents } from 'electron'
+import path from 'node:path'
 import { parseXPostCapture, parseXPostLocation } from './x-collection'
 import { installXReadingEnhancements } from './x-reading-page'
 import type { XBrowserBounds } from '../../shared/x-browser'
@@ -124,25 +125,39 @@ export function showXOriginal(parent: BrowserWindow, raw: unknown, token: string
   }
   if (original) closeXOriginal(original.token)
   const view = new WebContentsView({
-    webPreferences: { partition: X_PARTITION, sandbox: true, contextIsolation: true, nodeIntegration: false }
+    webPreferences: {
+      preload: path.join(__dirname, '../preload/x-original.js'),
+      partition: X_PARTITION, sandbox: true, contextIsolation: true, nodeIntegration: false
+    }
   })
   const wc = view.webContents
   configureXGuest(wc)
   original = { parent, token, view }
-  wc.once('destroyed', () => closeXOriginal(token))
-  wc.on('before-input-event', (event, input) => {
-    if (input.type !== 'keyDown' || input.key !== 'Escape' || parent.isDestroyed()) return
-    event.preventDefault()
-    if (input.isAutoRepeat || input.alt || input.control || input.meta || input.shift || input.isComposing) return
+  const fail = () => {
+    if (original?.view !== view) return
+    if (!parent.isDestroyed()) parent.webContents.send('x-browser:originalFailed', token)
+    closeXOriginal(token)
+  }
+  const timeout = setTimeout(fail, 20_000)
+  wc.once('destroyed', () => {
+    clearTimeout(timeout)
+    fail()
+  })
+  view.setVisible(false)
+  wc.ipc.on('x-original:ready', event => {
+    if (original?.view !== view || event.senderFrame !== wc.mainFrame || parent.isDestroyed()) return
+    clearTimeout(timeout)
+    view.setVisible(true)
+    if (parent.isFocused()) wc.focus()
+  })
+  wc.ipc.on('x-original:escape', event => {
+    if (original?.view !== view || event.senderFrame !== wc.mainFrame || parent.isDestroyed()) return
     parent.webContents.send('x-browser:originalEscape', token)
   })
   view.setBounds(bounds)
   parent.contentView.addChildView(view)
   void wc.loadURL(target.url).catch((error) => {
-    if (!wc.isDestroyed() && !parent.isDestroyed() && !String(error).includes('ERR_ABORTED')) {
-      parent.webContents.send('x-browser:originalFailed', token)
-      closeXOriginal(token)
-    }
+    if (!String(error).includes('ERR_ABORTED')) fail()
   })
   return true
 }
