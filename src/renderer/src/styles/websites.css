@@ -56,7 +56,7 @@
 .web-mode { display:flex; align-items:center; padding:2px }
 .web-mode button { width:32px; color:var(--muted) }
 .web-mode [aria-pressed=true] { color:#4398ff; background:var(--tint) }
-.web-strip { padding:0 20px 8px; font-size:13px; color:var(--muted); overflow:hidden; flex:none }
+.web-strip { padding:0 20px 8px; font-size:13px; color:var(--muted); overflow-x:auto; scrollbar-width:none; flex:none }
 .web-strip > button { flex:none }
 .web-strip .web-scope { background:var(--surface); border:1px solid var(--line) }
 .web-folders { display:flex; flex:1; min-width:0; gap:9px; overflow:auto; scrollbar-width:none }
@@ -113,6 +113,7 @@
 .web-library :is(footer,.web-empty) button { padding:7px 15px; border:1px solid var(--line); border-radius:8px; margin-right:6px }
 .web-library dialog { color:var(--color-text-primary); border:1px solid var(--line); background:var(--surface); border-radius:12px; box-shadow:0 12px 40px #0003 }
 .web-menu { position:fixed; margin:0; min-width:180px; max-height:60vh; padding:5px }
+.web-challenge-url { max-width:320px; overflow:hidden; text-overflow:ellipsis }
 .web-menu::backdrop { background:transparent }
 .web-menu button { display:flex; width:100%; justify-content:flex-start; padding:5px 10px }
 .web-dialog { margin:auto; width:min(440px,90vw); padding:0 }
@@ -143,17 +144,14 @@
   .web-search { order:5; width:100%; margin-top:6px }
   .web-toolbar small { margin-right:auto }
 }
-.grid.compact .web-entry { padding:14px; min-height:101px; border:1px solid var(--line); background:var(--surface); justify-content:center }
-.grid.compact .web-entry:hover { background:var(--hover) }
-.grid.compact .web-entry.selected { background:var(--tint) }
-.grid.compact .web-cover:not(:has(img)) { display:none }
-.grid.compact .web-identity { gap:12px; padding:0 }
-.grid.compact .web-identity strong { line-height:21px; margin-bottom:4px }
-.grid.compact .web-controls { top:auto; bottom:5px; right:5px }
-
-.grid.compact .web-entry:has(.web-cover img) { flex-direction:row; align-items:center; gap:12px; padding:10px }
-.grid.compact .web-cover:has(img) { width:34%; flex:none; aspect-ratio:5/4; border-radius:5px }
-.grid.compact .web-entry:has(.web-cover img) .web-favicon { display:none }
+.web-size { display:flex; align-items:center; flex:none; gap:6px; margin-inline:6px }
+.web-size input[type=range] { min-height:0; padding:0; border:0; cursor:pointer; width:clamp(74px,10cqw,132px); accent-color:#4398ff }
+.web-cover > div { align-items:center; gap:9px }
+.web-cover strong { max-width:100% }
+.web-cover > div > span:last-child { display:flex; align-items:center; gap:6px }
+.web-cover:has(.web-verify) > div { padding-bottom:54px }
+.web-library .web-verify { position:absolute; bottom:12px; left:50%; transform:translateX(-50%); background:var(--surface); border:1px solid var(--line); padding:5px 11px; white-space:nowrap }
+.web-fetch { flex-wrap:wrap }
 .web-strip .web-scope[aria-pressed=true] { color:var(--color-text-primary); background:var(--tint) }
 .web-toolbar h2 { font-size:23px }
 .web-library .web-nav > button.current { background:color-mix(in srgb, #418df0 25%, var(--surface)) }

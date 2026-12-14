@@ -10,9 +10,9 @@ import '../styles/websites.css'
 
 type Preferences = {
   scope: Scope; expanded: number[]; width: number; collapsed: boolean; recursive: boolean
-  sort: Sort; galleries: Record<string, boolean>
+  cardSize?: number; sort: Sort; galleries: Record<string, boolean>
 }
-type Popup = { x: number; y: number; folder?: Folder; site?: Website; more?: boolean }
+type Popup = { x: number; y: number; folder?: Folder; site?: Website; more?: boolean; challenges?: boolean }
 const storage = 'capybara:website-library:v1'
 function initial(): Preferences {
   const defaults: Preferences = { scope: 'all', expanded: [], width: 196, collapsed: false, recursive: true, sort: 'new', galleries: {} }
@@ -77,10 +77,9 @@ export function BookmarkView() {
   const groups = scope === 'all' && gallery
     ? root?.children.length === 1 && !root.links.length ? root.children[0].children : root?.children
     : folder?.children
-  const columns = gallery ? Math.min(5, Math.max(2, Math.floor((size.w + 16) / 256))) : 1
-  // Sparse caches should not turn hundreds of links into empty screenshot frames.
-  const compact = gallery && !onlyShots && withShots.length * 4 < Math.max(rows.length, 1)
-  const step = compact ? 118 : gallery ? Math.ceil((size.w - (columns - 1) * 16) / columns * 9 / 16) + 82 : 56
+  const cardSize = pref.cardSize ?? 380
+  const columns = gallery ? Math.max(1, Math.round((size.w + 16) / (cardSize + 16))) : 1
+  const step = gallery ? Math.ceil((size.w - (columns - 1) * 16) / columns * 9 / 16) + 90 : 56
   const start = Math.max(0, Math.floor(top / step) - 3) * columns
   const end = (Math.ceil((top + size.h) / step) + 3) * columns
   const visible = rows.slice(start, end)
@@ -310,9 +309,11 @@ export function BookmarkView() {
   const allPinned = batch.every(l => l.pinned)
   const expanded = !gallery && !preview && !pref.collapsed && size.area >= 1040
   const emptySearch = query.trim() && !rows.length && scope !== 'all' ? websiteResults(sites, 'all', query, sort).length : 0
-  const { paused, pending, deferred, offline } = media.status
-  const progress = paused ? '继续生成预览' : offline ? '离线等待' :
-    pending ? '自动预览 · 剩余 ' + pending : '稍后重试 · ' + deferred
+  const { paused, pending, deferred, offline, verification, checking } = media.status
+  const verify = (url: string) => void invoke('bookmarks:verifyThumb', url).catch(report)
+  const hasActivity = checking || paused || pending > 0 || deferred > 0 || verification.length > 0
+  const progress = checking ? '正在检查预览' : paused ? '继续生成预览' : offline ? '离线等待' :
+    pending ? '生成预览 · 剩余 ' + pending : '稍后重试 · ' + deferred
   const toggleLabel = paused ? '继续自动生成预览' : '暂停自动生成预览'
   const add = () => { if (root) setAction({ type: 'add', folder: folder ?? root }) }
   const newFolder = () => { if (root) setAction({ type: 'new', folder: folder ?? root }) }
@@ -361,7 +362,7 @@ export function BookmarkView() {
         <button onClick={() => setAction({ type: 'collect', sites: selection })}>收集到白板</button>
         <button onClick={() => setAction({ type: 'delete', sites: selection })}>删除</button>
         <button title="取消选择" onClick={() => setPicked([])}><Icon name="close" /></button>
-      </div> : !preview && (folder || gallery) && <div className="web-strip">
+      </div> : !preview && (folder || gallery || hasActivity) && <div className="web-strip">
         {folder && <button title="返回上级" onClick={() => navigate(folder.folder.parent_id > 1 ? folder.folder.parent_id : 'all')}><Icon name="arrowLeft" /></button>}
         {!!folder?.children.length && scope !== 1 && <button className="web-scope" onClick={() => { update({ recursive: !recursive }); scroll(0); highlight(0) }}>
           {recursive ? '含子目录' : '仅本层'}</button>}
@@ -370,25 +371,31 @@ export function BookmarkView() {
           {!!groups?.length && <button onClick={e => setPopup({ ...point(e), more: true })}>更多<Icon name="chevronDown" size={13} /></button>}
         </div>}
         {!gallery && <div className="web-folders">
-          <button onClick={() => navigate('all')}>全部网站</button>
+          {folder && <button onClick={() => navigate('all')}>全部网站</button>}
           {folder?.ancestors.filter(id => id !== 1).map(id => <button key={id} onClick={() => navigate(id)}>
             <Icon name="chevronRight" size={13} />{folders.get(id)?.folder.title}</button>)}
         </div>}
+        {gallery && <label className="web-size" title="调整预览卡片大小">
+          <Icon name="gallery" size={15} /><input aria-label="预览卡片大小" type="range" min={260} max={600} step={20}
+            value={cardSize} onChange={e => update({ cardSize: e.target.valueAsNumber })} /></label>}
         {gallery && (onlyShots || withShots.length > 0) && <button aria-pressed={onlyShots} className="web-scope"
           onClick={() => { setOnlyShots(!onlyShots); scroll(0); highlight(0); focus() }}>
           {onlyShots ? '查看全部' : '仅看截图 · ' + withShots.length}</button>}
-        {gallery && (paused || pending > 0 || deferred > 0) && <button onClick={media.togglePause}
+        {!!verification.length && <button className="web-scope" title="在窗口中完成网站验证" onClick={e => setPopup({ ...point(e), challenges: true })}>
+          待验证 · {verification.length}</button>}
+        {(checking || paused || pending > 0 || deferred > 0) && <button onClick={media.togglePause}
           aria-label={toggleLabel} title={toggleLabel + '（全部网站） · 等待 ' + pending + ' · 稍后重试 ' + deferred}>
           {paused ? <Play size={14} /> : <Pause size={14} />}{progress}</button>}
       </div>}
       {!gallery && !preview && <div className="web-head"><span>网站</span><span>所在文件夹</span><span>{scope === 'recent' ? '打开时间' : '收藏时间'}</span></div>}
-      <div className={'web-results' + (gallery ? compact ? ' grid compact' : ' grid' : '')} ref={list} tabIndex={0} role="listbox" aria-label="网站列表"
+      <div className={'web-results' + (gallery ? ' grid' : '')} ref={list} tabIndex={0} role="listbox" aria-label="网站列表"
         aria-multiselectable aria-activedescendant={selected && index >= start && index < end ? 'website-' + active : undefined}
         onScroll={e => setTop(e.currentTarget.scrollTop)}>
         {rows.length ? <div style={{ height: Math.ceil(rows.length / columns) * step, position: 'relative' }}>
           <div className="web-window" style={{ top: Math.floor(start / columns) * step, gridTemplateColumns: `repeat(${columns},minmax(0,1fr))`, gridAutoRows: step }}>
             {visible.map((s, i) => <SiteEntry key={s.id} site={s} selected={multi ? picked.includes(s.id) : active === s.id}
               multi={multi} gallery={gallery} recent={scope === 'recent'} shot={media.covers[s.url]}
+              generating={media.status.current === s.url} verify={verification.includes(s.url) ? () => verify(s.url) : undefined}
               menu={e => siteMenu(s, point(e))} open={() => open(s)} preview={() => toggleLook(s)}
               folder={() => { navigate(s.folder_id); highlight(s.id) }}
               pick={e => {
@@ -417,12 +424,13 @@ export function BookmarkView() {
         </div>}
       </div>
     </main>
-    {preview && <QuickLook site={selected} media={media} index={index} count={rows.length} close={closeLook}
+    {preview && <QuickLook verify={() => verify(selected.url)} site={selected} media={media} index={index} count={rows.length} close={closeLook}
       go={go} open={() => open(selected)} copy={() => copy(selected)} collect={() => setAction({ type: 'collect', sites: [selected] })} />}
     {popup && <Menu x={popup.x} y={popup.y} close={() => setPopup(undefined)}>
       {context ? <>
         <button onClick={() => toggleLook(context)}><Icon name="eye" />快速预览</button>
         <button onClick={() => open(context)}><Icon name="external" />打开网站</button>
+        <button onClick={() => verify(context.url)}><Icon name="gallery" />在窗口中验证并截图</button>
         <button onClick={() => copy(context)}><Copy size={16} />复制网址</button>
         <button onClick={() => void edit(batch, allPinned ? 'unpin' : 'pin')}><PushPin size={16} />{allPinned ? '取消置顶' : '置顶'}</button>
         <button onClick={() => setAction({ type: 'collect', sites: batch })}><Icon name="board" />收集到白板</button>
@@ -437,7 +445,8 @@ export function BookmarkView() {
           if (items.length) open(items[Math.floor(Math.random() * items.length)])
         }}><Icon name="shuffle" />随机打开</button>
         <button className="danger" onClick={() => setAction({ type: 'removeFolder', folder: dir })}><Icon name="trash" />删除文件夹</button>
-      </> : popup.more ? groups?.map(n => <button key={n.folder.id} onClick={() => navigate(n.folder.id)}><Icon name="folder" />{n.folder.title}</button>) : <>
+      </> : popup.challenges ? verification.map(url => <button key={url} title={url} onClick={() => verify(url)}>
+        <Icon name="external" /><span className="web-challenge-url">{url.replace(/^https?:\/\//, '')}</span></button>) : popup.more ? groups?.map(n => <button key={n.folder.id} onClick={() => navigate(n.folder.id)}><Icon name="folder" />{n.folder.title}</button>) : <>
         <button onClick={add}><Icon name="plus" />添加网站</button>
         <button onClick={newFolder}><Icon name="folder" />新建文件夹</button>
         <button onClick={() => setAction({ type: 'import' })}><Icon name="upload" />导入网站…</button>

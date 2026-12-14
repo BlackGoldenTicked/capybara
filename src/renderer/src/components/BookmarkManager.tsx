@@ -181,7 +181,7 @@ export function BookmarkManager() {
                 >
                   {browserProfiles.map((p) => (
                     <option key={p.id} value={p.id}>
-                      {p.profileName}{p.accountEmail ? ` (${p.accountEmail})` : ''} · {p.bookmarkCount} 条
+                      {p.profileName}{p.profileName !== p.profileDir && ' · ' + p.profileDir}{p.accountEmail ? ` (${p.accountEmail})` : ''} · {p.bookmarkCount} 条
                     </option>
                   ))}
                 </select>

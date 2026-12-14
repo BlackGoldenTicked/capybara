@@ -81,7 +81,7 @@ import { diagSnapshot, diagTestPurge, diagRefreshFeed, diagRefreshAll, forceRefr
 import { addWebsite, openWebsite, editWebsites, restoreWebsites, collectWebsites } from './lib/bookmark-library'
 import {
   cachedThumbs, refreshThumb, startThumbs, stopThumbs, scheduleThumbScan,
-  prioritizeThumbs, pauseThumbs, thumbStatus
+  prioritizeThumbs, pauseThumbs, thumbStatus, verifyThumb
 } from './lib/thumbs'
 
 if (!app.isPackaged) {
@@ -138,7 +138,7 @@ function persistParsedBookmarks(parsed: ParsedBookmark[]): { added: number; tota
   }
 
   const added = importBookmarkLinks(linksToInsert)
-  if (added) scheduleThumbScan()
+  scheduleThumbScan()
   const stats = bookmarkStats()
   return { added, total: parsed.length, folders: stats.folderCount }
 }
@@ -979,8 +979,9 @@ function registerIpc() {
     }) as never,
 
     // ===== 浏览器收藏夹 =====
-    'bookmarks:tree': (() => getBookmarkTree()) as never,
+    'bookmarks:tree': rescanAfter(getBookmarkTree) as never,
     'bookmarks:thumbs': cachedThumbs as never,
+    'bookmarks:verifyThumb': verifyThumb as never,
     'bookmarks:thumbStatus': thumbStatus as never,
     'bookmarks:pauseThumbs': pauseThumbs as never,
     'bookmarks:prioritize': prioritizeThumbs as never,

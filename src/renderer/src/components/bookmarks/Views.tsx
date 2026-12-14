@@ -68,7 +68,7 @@ export function useCovers(urls: string[]) {
     }).catch(() => {})
     return () => { alive = false }
   }, [urls])
-  const [status, setStatus] = useState<ThumbStatus>({ pending: 0, deferred: 0, current: null, paused: false, offline: false })
+  const [status, setStatus] = useState<ThumbStatus>({ checking: false, verification: [], pending: 0, deferred: 0, current: null, paused: false, offline: false })
   useEffect(() => {
     let initial = true
     const off = window.capybara.onBookmarkThumbStatus(state => {
@@ -149,8 +149,9 @@ function SiteIcon({ site }: { site: Website }) {
   return <span aria-hidden className="web-favicon"  style={{ backgroundColor: feedColor(site.host) }}>{site.host.charAt(0).toUpperCase()}</span>
 }
 
-export function SiteEntry({ site, selected, multi, gallery, recent, shot, pick, menu, open, preview, folder }: {
+export function SiteEntry({ site, selected, multi, gallery, recent, shot, verify, generating, pick, menu, open, preview, folder }: {
   site: Website; selected: boolean; multi: boolean; gallery: boolean; recent: boolean; shot?: string | null
+  verify?: () => void; generating: boolean
   pick: (e: React.MouseEvent) => void; menu: (e: React.MouseEvent) => void
   open: () => void; preview: () => void; folder: () => void
 }) {
@@ -161,7 +162,10 @@ export function SiteEntry({ site, selected, multi, gallery, recent, shot, pick, 
     onClick={pick} onDoubleClick={open} onContextMenu={menu}>
     {gallery && <div className="web-cover">{shot && broken !== shot ?
       <img src={'cover://' + shot} alt="" loading="lazy" onError={() => setBroken(shot)} /> :
-      <div><strong>{site.host}</strong><span>{site.address === site.host ? site.title : site.address.slice(site.host.length)}</span></div>}</div>}
+      <div><SiteIcon site={site} /><strong>{site.host}</strong>
+        {generating && <span><Icon name="refresh" size={14} className="spin" /> 正在生成预览</span>}</div>}
+      {verify && <button className="web-verify" onClick={e => { e.stopPropagation(); verify() }}>验证后生成预览</button>}
+    </div>}
     <div className="web-identity" title={site.title + '\n' + site.url}>
       {multi && selected ? <span className="web-check"><Icon name="check" /></span> : <SiteIcon site={site} />}
       <div><strong>{site.pinned > 0 && <PushPin size={13} weight="fill" />} {site.title}</strong><span>{site.address}</span></div>
@@ -179,11 +183,12 @@ export function SiteEntry({ site, selected, multi, gallery, recent, shot, pick, 
   </div>
 }
 
-export function QuickLook({ site, media, index, count, go, close, open, collect, copy }: {
-  site: Website; media: ReturnType<typeof useCovers>; index: number; count: number
+export function QuickLook({ site, verify, media, index, count, go, close, open, collect, copy }: {
+  verify: () => void; site: Website; media: ReturnType<typeof useCovers>; index: number; count: number
   go: (index: number) => void; close: () => void; open: () => void; collect: () => void; copy: () => void
 }) {
   const shot = media.covers[site.url]
+  const challenge = media.status.verification.includes(site.url)
   const busy = media.pending.has(site.url) || media.status.current === site.url
   const [broken, setBroken] = useState('')
   return <aside className="web-preview" aria-label="快速预览">
@@ -204,7 +209,8 @@ export function QuickLook({ site, media, index, count, go, close, open, collect,
         <button disabled={busy} title="将联网访问此网站并在本地保存截图" onClick={() => media.generate([site.url])}>
           <Icon name="refresh" className={busy ? 'spin' : ''} size={14} />
           {busy ? '正在生成…' : shot ? '刷新网页截图' : '联网生成网页截图'}</button>
-        {!busy && (media.failed.has(site.url) || (shot && broken === shot)) && <span role="status">预览不可用，可重试</span>}
+        {!busy && <button onClick={verify}>{challenge ? '完成网站验证' : '在窗口中验证并截图'}</button>}
+        {!challenge && !busy && (media.failed.has(site.url) || (shot && broken === shot)) && <span role="status">预览不可用，可重试</span>}
       </div>
     </section>
   </aside>

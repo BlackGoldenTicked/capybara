@@ -1410,6 +1410,14 @@ export interface BookmarkTreeNode {
 }
 
 function migrateBookmarks() {
+  // Independent of bookmark IDs so deletion and reimport retain the preview.
+  db.exec(`CREATE TABLE IF NOT EXISTS bookmark_thumbnails (
+    url TEXT PRIMARY KEY,
+    filename TEXT,
+    verification INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+  )`)
+
   // 建表分步执行（避免 node:sqlite 对多语句 exec + 自引用外键的兼容问题）
   db.exec(`CREATE TABLE IF NOT EXISTS bookmark_folders (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,

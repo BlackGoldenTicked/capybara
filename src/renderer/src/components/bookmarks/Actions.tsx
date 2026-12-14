@@ -42,6 +42,10 @@ export function WebsiteDialog({ action, folders, close, onSaved }: {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [profiles, setProfiles] = useState<BrowserProfileInfo[]>()
+  const [browserId, setBrowserId] = useState('')
+  const browsers = new Map(profiles?.map(p => [p.browserId, p.browserName]))
+  const selectedBrowser = browserId || profiles?.[0]?.browserId
+  const available = profiles?.filter(p => p.browserId === selectedBrowser)
   const [board, setBoard] = useState(() => {
     const last = Number(localStorage.getItem('websites:last-board'))
     return boards.find(b => b.id === last)?.id || boards[0]?.id || 0
@@ -140,10 +144,18 @@ export function WebsiteDialog({ action, folders, close, onSaved }: {
       {type === 'clear' && <p>仅清空 Capybara 内的网站打开记录，收藏会保留。</p>}
       {type === 'delete' && <p>仅从 Capybara 移除，浏览器里的收藏会保留。</p>}
       {type === 'import' && <>
-        <p>从本机浏览器或书签 HTML 导入，自动跳过相同网址。</p>
-        {profiles?.length ? <><label>浏览器与个人资料<select name="profile">
-          {profiles.map(p => <option key={p.id} value={p.id}>{p.browserName} · {p.profileName} · {p.bookmarkCount} 条</option>)}
-        </select></label><label><input type="checkbox" name="group" /> 以浏览器名称创建上级目录</label></> :
+        <p>相同网址复用本地截图，缺少的预览会在后台生成。</p>
+        {profiles?.length ? <>
+          <label>浏览器<select name="browser" value={selectedBrowser} onChange={e => setBrowserId(e.target.value)}>
+            {[...browsers].map(([id, name]) => <option key={id} value={id}>{name}</option>)}
+          </select></label>
+          <label>个人资料（Profile）<select key={selectedBrowser} name="profile">
+            {available?.map(p => <option key={p.id} value={p.id}>
+              {p.profileName}{p.profileName !== p.profileDir && ' · ' + p.profileDir} · {p.bookmarkCount} 条
+            </option>)}
+          </select></label>
+          <label><input type="checkbox" name="group" /> 为该浏览器和个人资料创建独立目录</label>
+        </> :
           <p>{profiles ? '未发现本机浏览器收藏' : '正在查找浏览器…'}</p>}
       </>}
       {error && <p role="alert">{error}</p>}

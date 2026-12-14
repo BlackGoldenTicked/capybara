@@ -38,7 +38,7 @@ const validChannels = [
   'bookmarks:tree', 'bookmarks:stats', 'bookmarks:createFolder', 'bookmarks:renameFolder', 'bookmarks:deleteFolder', 'bookmarks:moveFolder', 'bookmarks:listLinks', 'bookmarks:deleteLink', 'bookmarks:import', 'bookmarks:detectBrowsers', 'bookmarks:importFromBrowser', 'bookmarks:aiClassify',
   'bookmarks:thumbs', 'bookmarks:thumbStatus', 'bookmarks:pauseThumbs', 'bookmarks:prioritize', 'bookmarks:add', 'bookmarks:open', 'bookmarks:edit',
   'bookmarks:undo', 'bookmarks:collect', 'bookmarks:clearRecent',
-  'bookmarks:thumbRefresh',
+  'bookmarks:thumbRefresh', 'bookmarks:verifyThumb',
   'llm:providers', 'llm:config', 'llm:saveConfig', 'llm:test'
 ] as const
 
