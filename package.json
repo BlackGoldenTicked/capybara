@@ -1,6 +1,6 @@
 {
   "name": "capybara",
-  "version": "0.7.235",
+  "version": "0.7.243",
   "private": true,
   "description": "Capybara - personal knowledge pipeline desktop client",
   "main": "out/main/index.js",
@@ -64,7 +64,10 @@
     "extraResources": [
       {
         "from": "build/logos",
-        "to": "logos"
+        "to": "logos",
+        "filter": [
+          "*.png"
+        ]
       }
     ]
   },

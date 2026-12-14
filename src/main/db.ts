@@ -4,6 +4,7 @@ import fs from 'node:fs'
 import { app } from 'electron'
 import { decodeHtmlEntities, htmlToSnippet } from './lib/html'
 import { DISCOVER_ROLES, DISCOVER_SOURCES, ROLE_SOURCE_MAP } from './discover/data'
+import type { XReadingHistoryEntry } from '../shared/x-browser'
 import type { BoardLayoutChange } from '../shared/board-layout'
 
 export type ItemStatus = 'inbox' | 'later' | 'favorite' | 'archived'
@@ -341,6 +342,14 @@ function migrate() {
       fetched_at TEXT NOT NULL DEFAULT (datetime('now')),
       UNIQUE(url, source_type)
     );
+    CREATE TABLE IF NOT EXISTS x_reading_history (
+      id TEXT PRIMARY KEY,
+      handle TEXT NOT NULL,
+      url TEXT NOT NULL,
+      text TEXT NOT NULL,
+      seen_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS x_reading_history_seen ON x_reading_history(seen_at DESC);
     CREATE TABLE IF NOT EXISTS settings (
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL DEFAULT ''
@@ -433,6 +442,8 @@ function migrate() {
   for (const col of [
     'kind TEXT NOT NULL DEFAULT "article"',
     'media_url TEXT NOT NULL DEFAULT ""',
+    'x_bookmark_rank TEXT',
+    'x_bookmarked_at TEXT',
     'media_type TEXT NOT NULL DEFAULT ""',
     'duration INTEGER NOT NULL DEFAULT 0',
     'transcript TEXT NOT NULL DEFAULT ""'
@@ -608,7 +619,7 @@ export interface ItemRow {
   fetched_at: string
 }
 
-const LIST_COLS = 'i.id,i.source_type,i.source_name,i.url,i.title,i.author,i.summary,i.cover_url,i.cover_path,i.status,i.is_read,i.published_at,i.fetched_at,i.kind,i.media_url,i.media_type,i.duration'
+const LIST_COLS = 'i.id,i.source_type,i.source_name,i.url,i.title,i.author,i.summary,i.cover_url,i.cover_path,i.status,i.is_read,i.published_at,i.fetched_at,i.kind,i.media_url,i.media_type,i.duration,i.x_bookmarked_at'
 
 function hasFts(): boolean {
   return !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='items_fts'").get()
@@ -656,7 +667,9 @@ function buildListWhere(view: View, search: string, sourceType: string | null, s
 /** 分页列表：按订阅源翻页浏览历史条目，每次一页 15 条 */
 export function listItemsPage(view: View, search: string, sourceType: string | null, sourceName: string | null, page: number, pageSize: number): ItemRow[] {
   const { where, args } = buildListWhere(view, search, sourceType, sourceName)
-  const orderBy = 'COALESCE(i.published_at, i.fetched_at) DESC'
+  const orderBy = sourceType === 'x_bookmark'
+    ? 'i.x_bookmark_rank DESC, i.fetched_at DESC, i.id DESC'
+    : 'COALESCE(i.published_at, i.fetched_at) DESC'
   const limitArgs: SQLInputValue[] = [...args, pageSize, page * pageSize]
   console.log('[listItemsPage]', { view, search, sourceType, sourceName, page, pageSize, where, args })
   const rows = search && hasFts()
@@ -667,7 +680,7 @@ export function listItemsPage(view: View, search: string, sourceType: string | n
 }
 
 export function listItems(view: View, search: string, sourceType?: string | null, sourceName?: string | null): ItemRow[] {
-  return listItemsPage(view, search, sourceType ?? null, sourceName ?? null, 0, 500)
+  return listItemsPage(view, search, sourceType ?? null, sourceName ?? null, 0, sourceType === 'x_bookmark' ? -1 : 500)
 }
 
 /** 各来源条目计数，供侧边栏 GitHub ★ / Twitter 书签 等分区显示数量 */
@@ -816,13 +829,14 @@ export function upsertItem(input: Partial<Item>): { id: number; changed: boolean
       existing.kind === nextKind &&
       existing.media_url === nextMediaUrl &&
       existing.media_type === nextMediaType &&
-      existing.duration === nextDuration
+      existing.duration === nextDuration &&
+      !(st === 'x_bookmark' && input.published_at && input.published_at !== existing.published_at)
     if (same) return { id: existing.id, changed: false, inserted: false }
   }
   // 增量更新策略：已有条目不覆盖 published_at（除非原来就没有）
   // 防止 RSS 源重新生成 pubDate 导致历史时间被冲掉
   let finalPubDate = input.published_at ?? new Date().toISOString()
-  if (existing && existing.published_at) {
+  if (existing && existing.published_at && !(st === 'x_bookmark' && input.published_at)) {
     // 已有条目：检测原 published_at 是否是回退值（与 fetched_at 几乎同时）
     try {
       const pd = new Date(existing.published_at.includes('T') ? existing.published_at : existing.published_at.replace(' ', 'T') + 'Z')
@@ -846,7 +860,7 @@ export function upsertItem(input: Partial<Item>): { id: number; changed: boolean
       nextTitle, nextAuthor, nextSummary, nextContentText,
       nextContentHtml, nextCoverUrl, finalPubDate,
       input.feed_id ?? 0, nextKind, nextMediaUrl, nextMediaType, nextDuration)
-  const id = Number(r.lastInsertRowid) || existing?.id || 0
+  const id = existing?.id ?? Number(r.lastInsertRowid)
   // 手动同步 items_fts：先删该 rowid 再重插（覆盖 ON CONFLICT UPDATE 路径触发器可能失效的情况，确保 FTS 索引与 items 一致）
   if (id) {
     try {
@@ -973,6 +987,34 @@ export function clearInbox() {
   db.prepare("DELETE FROM items WHERE status = 'inbox' AND id NOT IN (SELECT COALESCE(item_id,-1) FROM board_cards)").run()
 }
 
+export function recordXReadingHistory(posts: Omit<XReadingHistoryEntry, 'seenAt'>[]): void {
+  const insert = db.prepare(`INSERT INTO x_reading_history(id, handle, url, text, seen_at) VALUES (?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET handle=excluded.handle, url=excluded.url, text=excluded.text, seen_at=excluded.seen_at`)
+  const seenAt = Date.now()
+  db.exec('BEGIN IMMEDIATE')
+  try {
+    for (const post of posts) insert.run(post.id, post.handle, post.url, post.text, seenAt)
+    db.exec(`DELETE FROM x_reading_history WHERE id IN (
+      SELECT id FROM x_reading_history ORDER BY seen_at DESC, id DESC LIMIT -1 OFFSET 500
+    )`)
+    db.exec('COMMIT')
+  } catch (error) {
+    db.exec('ROLLBACK')
+    throw error
+  }
+}
+
+export function listXReadingHistory(query: string): XReadingHistoryEntry[] {
+  const term = query.trim().replace(/^@/, '').toLowerCase().slice(0, 160)
+  return db.prepare(`SELECT id, handle, url, text, seen_at AS seenAt FROM x_reading_history
+    WHERE instr(lower(handle || ' ' || text), ?) > 0 ORDER BY seen_at DESC, id DESC LIMIT 100`)
+    .all(term) as unknown as XReadingHistoryEntry[]
+}
+
+export function clearXReadingHistory(): void {
+  db.exec('DELETE FROM x_reading_history')
+}
+
 // ===================== Boards（白板） =====================
 export function listBoards(): Board[] {
   return db.prepare('SELECT id, name, updated_at FROM boards ORDER BY updated_at DESC').all() as unknown as Board[]
@@ -1006,12 +1048,13 @@ function getCard(id: number): StoredCard {
 }
 
 /** 把本地文件拷入 board-assets 目录，以 cardId 命名，避免重名；返回可被 board-asset:// 协议访问的元数据 */
-function stageAsset(sourcePath: string, cardId: number): { file: string; name: string; size: number; mime: string } {
+function stageAsset(sourcePath: string, cardId: number, move = false): { file: string; name: string; size: number; mime: string } {
   const ext = path.extname(sourcePath) || ''
   const name = path.basename(sourcePath)
   const dest = path.join(assetsDir, `${cardId}${ext}`)
-  fs.copyFileSync(sourcePath, dest)
-  const size = fs.statSync(dest).size
+  const size = fs.statSync(sourcePath).size
+  if (move) fs.renameSync(sourcePath, dest)
+  else fs.copyFileSync(sourcePath, dest)
   return { file: `${cardId}${ext}`, name, size, mime: '' }
 }
 
@@ -1035,14 +1078,14 @@ export function listCards(boardId: number): StoredCard[] {
   return db.prepare('SELECT * FROM board_cards WHERE board_id = ? ORDER BY created_at ASC, id ASC').all(boardId) as unknown as StoredCard[]
 }
 
-export function addCard(c: NewCard): StoredCard {
+export function addCard(c: NewCard, moveAsset = false): StoredCard {
   const r = db.prepare(`INSERT INTO board_cards (board_id, kind, item_id, x, y, w, h, title, body, payload)
     VALUES (?,?,?,?,?,?,?,?,?,?)`)
     .run(c.board_id, c.kind, c.item_id ?? null, c.x, c.y, c.w, c.h, c.title, c.body, c.payload || '{}')
   const id = Number(r.lastInsertRowid)
   if (c._sourcePath && (c.kind === 'image' || c.kind === 'file' || c.kind === 'video')) {
     const p = JSON.parse(c.payload || '{}')
-    if (c.kind === 'video') {
+    if (c.kind === 'video' && !moveAsset) {
       // 视频只引用原始路径，不拷贝（文件通常很大，拷贝浪费空间）
       p.localPath = c._sourcePath
       p.name = path.basename(c._sourcePath)
@@ -1050,10 +1093,22 @@ export function addCard(c: NewCard): StoredCard {
       p.mime = ''
     } else {
       // 图片/文件仍拷贝到 board-assets
-      const meta = stageAsset(c._sourcePath, id)
+      let meta
+      try {
+        meta = stageAsset(c._sourcePath, id, moveAsset)
+      } catch (error) {
+        db.prepare('DELETE FROM board_cards WHERE id = ?').run(id)
+        throw error
+      }
       p.file = meta.file; p.name = meta.name; p.size = meta.size; p.mime = meta.mime
     }
-    db.prepare('UPDATE board_cards SET payload = ? WHERE id = ?').run(JSON.stringify(p), id)
+    try {
+      db.prepare('UPDATE board_cards SET payload = ? WHERE id = ?').run(JSON.stringify(p), id)
+    } catch (error) {
+      if (moveAsset && p.file) fs.rmSync(path.join(assetsDir, p.file), { force: true })
+      db.prepare('DELETE FROM board_cards WHERE id = ?').run(id)
+      throw error
+    }
   }
   return getCard(id)
 }

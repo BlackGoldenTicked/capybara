@@ -1,3 +1,4 @@
+import type { XBrowserState, XCollectionRequest, XLocalMuteChange, XPreviewRequest } from '../../shared/x-browser'
 export type MediaKind = 'article' | 'podcast' | 'video'
 
 export interface Item {
@@ -10,9 +11,11 @@ export interface Item {
   summary: string
   content_text: string
   content_html: string
+  cover_url: string
   cover_path: string
   status: 'inbox' | 'later' | 'favorite' | 'archived'
   is_read: number
+  x_bookmarked_at?: string | null
   published_at: string
   fetched_at: string
   kind: MediaKind
@@ -35,6 +38,7 @@ export interface ItemRow {
   cover_path: string
   status: 'inbox' | 'later' | 'favorite' | 'archived'
   is_read: number
+  x_bookmarked_at?: string | null
   published_at: string
   fetched_at: string
   kind: MediaKind
@@ -235,10 +239,17 @@ interface CapybaraBridge {
   onSyncState(cb: (state: SyncProgressState) => void): () => void
   onGithubProgress(cb: (progress: GithubSyncProgress) => void): () => void
   /** 订阅 X 登录/书签导入进度 */
-  onXProgress(cb: (progress: { phase: string; count: number }) => void): void
+  onXProgress(cb: (progress: { phase: string; count: number }) => void): () => void
   onNetLog(cb: (entry: NetLogEntry) => void): void
   /** 订阅书签网页缩略图捕获完成事件；返回取消订阅函数 */
   onBookmarkThumb(cb: (payload: { url: string; rel: string | null }) => void): () => void
+  onXOriginalEvent(cb: (token: string, failed: boolean) => void): () => void
+  onXPreviewImage(cb: (request: XPreviewRequest) => void): () => void
+  onXCollect(cb: (request: XCollectionRequest) => void): () => void
+  onXLocalMute(cb: (change: XLocalMuteChange) => void): () => void
+  onXReaderColumns(cb: (columns: 1 | 2) => void): () => void
+  onXBrowserState(cb: (state: XBrowserState) => void): () => void
+  onXBookmarkAdded(cb: (payload: { added: number; handle?: string; batch?: boolean }) => void): () => void
   getPathForFile(file: File): string
 }
 

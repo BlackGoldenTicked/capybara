@@ -1,6 +1,8 @@
 import { app, BrowserWindow, ipcMain, protocol, shell, dialog, nativeImage, net } from 'electron'
 // 默认 app 图标的文件名（getSetting 未设置 logo 时作为应用内置默认）
 const DEFAULT_LOGO = '呆若.png'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
 import path from 'node:path'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -11,7 +13,7 @@ import {
   View, ItemStatus, MediaKind,
   listFeeds, listFeedsPage, countFeeds, addFeed, addFeeds, deleteFeed, upsertItem,
   listBoards, createBoard, deleteBoard,
-  listCards, addCard, updateCard, moveCard, applyBoardLayout, deleteCard, renameBoard, getAssetsDir, getImagesDir,
+  listXReadingHistory, clearXReadingHistory, listCards, addCard, updateCard, moveCard, applyBoardLayout, deleteCard, renameBoard, getAssetsDir, getImagesDir,
   listLinks, addLink, deleteLink, updateLink,
   getSetting, setSetting, sourceCounts, getDbFile, getDb,
   setCustomDbPath, getCustomDbPath,
@@ -34,6 +36,14 @@ import {
   hasLegacySafeStorageCred
 } from './sources/github-auth'
 import { xStatus, loginX, logoutX, importXBookmarks } from './sources/x-auth'
+import {
+  attachXBrowser, setXBrowserBounds, setXBrowserVisible, setXBrowserTheme,
+  navigateXBrowser, switchXTimeline, getXBrowserConfig, setXBrowserConfig, destroyXBrowser,
+  refreshXBrowserSession, syncXBrowserBookmarks, restoreXHiddenPost, setXLocalMute
+} from './sources/x-browser'
+import { closeXPostPreview, loadXPostPreview, closeXOriginal, showXOriginal, openXPostBlock } from './sources/x-post-preview'
+import { collectXPost, xDownloadDirectory } from './sources/x-collection'
+import type { XBrowserAction, XBrowserBounds, XBrowserConfig, XThemeVars, XTimelineTab } from '../shared/x-browser'
 import { marked } from 'marked'
 import * as cheerio from 'cheerio'
 
@@ -373,6 +383,7 @@ function logoDir(): string {
 }
 
 /** 扫描 logo 目录内所有 .png，返回 {id, name, thumb}（thumb 为 128×128 缩略图 data URL，供设置页直接展示，规避中文文件名的 URL 编码问题）。 */
+let logoListCache: { sig: string; items: Array<{ id: string; name: string; thumb: string }> } | null = null
 function listLogos(): Array<{ id: string; name: string; thumb: string }> {
   const dir = logoDir()
   const out: Array<{ id: string; name: string; thumb: string }> = []
@@ -381,25 +392,50 @@ function listLogos(): Array<{ id: string; name: string; thumb: string }> {
     const files = fs.readdirSync(dir)
       .filter((f) => f.toLowerCase().endsWith('.png'))
       .sort((a, b) => a.localeCompare(b, 'zh-Hans'))
+    const sig = files.map((f) => {
+      try { return `${f}:${fs.statSync(path.join(dir, f)).mtimeMs}` } catch { return f }
+    }).join('|')
+    if (logoListCache && logoListCache.sig === sig) return logoListCache.items
     for (const f of files) {
       const img = nativeImage.createFromPath(path.join(dir, f))
       const thumb = img.isEmpty() ? '' : img.resize({ width: 128, height: 128 }).toDataURL()
       out.push({ id: f, name: f.replace(/\.png$/i, ''), thumb })
     }
+    logoListCache = { sig, items: out }
   } catch { /* 目录不可读则忽略 */ }
   return out
 }
 
-/** 把指定 logo 应用到 Dock 图标（macOS）；id 为空或文件缺失则回退到内置 png。 */
-function applyLogo(id: string): void {
-  if (!app.dock) return // 非 macOS 无 Dock，忽略
-  let p = ''
-  if (id) p = path.join(logoDir(), id)
-  if (!p || !fs.existsSync(p)) p = path.join(logoDir(), DEFAULT_LOGO)
-  try {
-    const img = nativeImage.createFromPath(p)
-    if (!img.isEmpty()) app.dock.setIcon(img)
-  } catch { /* 图标读取失败则保持现状 */ }
+// app.dock controls only the running tile. Ask Finder to keep a custom
+// icon on the outer bundle, without replacing any signed Contents resources.
+const setFileIcon = `
+  ObjC.import('AppKit')
+  function run(argv) {
+    const workspace = $.NSWorkspace.sharedWorkspace
+    const image = $.NSImage.alloc.initWithContentsOfFile(argv[1])
+    if (!image.isValid || !workspace.setIconForFileOptions(image, argv[0], 0)) throw Error('Cannot set icon')
+    workspace.noteFileSystemChanged(argv[0])
+  }
+`
+let iconWrite = Promise.resolve()
+function applyLogo(id: string, persist: boolean) {
+  if (typeof id !== 'string' || path.basename(id) !== id || !id.endsWith('.png')) throw new Error('无效的图标名称')
+  const file = path.join(logoDir(), id)
+  const image = nativeImage.createFromPath(file)
+  if (image.isEmpty()) throw new Error('应用图标不可用')
+  if (persist) setSetting('logo', id)
+  app.dock?.setIcon(image)
+  if (!app.isPackaged || process.platform !== 'darwin') return true
+  const bundle = path.resolve(app.getPath('exe'), '../../..')
+  if (!bundle.endsWith('.app')) return false
+  if (!persist && getSetting('finder_logo') === id && fs.existsSync(path.join(bundle, 'Icon\r'))) return true
+  const write = iconWrite.then(async () => {
+    if (getSetting('logo') !== id) return
+    await promisify(execFile)('/usr/bin/osascript', ['-l', 'JavaScript', '-e', setFileIcon, bundle, file], { timeout: 10000 })
+    setSetting('finder_logo', id)
+  })
+  iconWrite = write.catch(() => {})
+  return write.then(() => true, () => false)
 }
 
 function createWindow() {
@@ -423,7 +459,7 @@ function createWindow() {
     }
     return { action: 'deny' }
   })
-  mainWindow.on('closed', () => { mainWindow = null })
+  mainWindow.on('closed', () => { destroyXBrowser(); mainWindow = null })
   // 网络诊断日志转发目标：开发者模式关闭时窗口仍持有引用，仅面板不渲染
   setNetLogWindow(mainWindow)
   // 开发者模式：启动时自动打开 DevTools（排查网络 / 抓取 / 渲染问题）
@@ -487,7 +523,7 @@ function registerIpc() {
     // 应用图标（Dock logo）：列出内置 logo 目录下所有 PNG，供设置页切换
     'app:logoList': (() => listLogos()) as never,
     // 切换 Dock 图标：持久化选择 + 立即应用到 Dock
-    'app:setLogo': ((id: string) => { setSetting('logo', id); applyLogo(id); return true }) as never,
+    'app:setLogo': ((id: string) => applyLogo(id, true)) as never,
     // 暴露数据库文件绝对路径，便于用户在「设置 → 操作」里核对自己运行的 app 到底指向哪个库
     'app:dbFile': () => getDbFile(),
     'app:openDbDir': (() => { try { shell.openPath(path.dirname(getDbFile())); } catch { /* 忽略 */ } return true }) as never,
@@ -876,11 +912,51 @@ function registerIpc() {
     'x:markSynced': ((total: number) => markXSyncComplete(Number(total) || 0)) as never,
     // ===== X（Twitter）书签：内置窗口登录 → 会话内抓取书签（免付费 API） =====
     'x:status': (async () => xStatus()) as never,
-    'x:login': (async () =>
-      loginX((p) => mainWindow?.webContents.send('x:progress', p))) as never,
-    'x:logout': (async () => logoutX()) as never,
+    'x:login': (async () => {
+      const result = await loginX((p) => mainWindow?.webContents.send('x:progress', p))
+      await refreshXBrowserSession()
+      return result
+    }) as never,
+    'x:logout': (async () => {
+      const result = await logoutX()
+      await refreshXBrowserSession()
+      return result
+    }) as never,
     'x:importBookmarks': (async () => {
       const r = await importXBookmarks((p) => mainWindow?.webContents.send('x:progress', p))
+      notifyRefresh()
+      return r
+    }) as never,
+    // ===== X（Twitter）内嵌浏览视图（WebContentsView） =====
+    'x-browser:attach': ((bounds: XBrowserBounds, url?: string) => {
+      if (!mainWindow || mainWindow.isDestroyed()) return null
+      return attachXBrowser(mainWindow, bounds, url)
+    }) as never,
+    'x-browser:setBounds': ((bounds: XBrowserBounds) => { setXBrowserBounds(bounds); return true }) as never,
+    'x-browser:setVisible': ((show: boolean) => { setXBrowserVisible(Boolean(show)); return true }) as never,
+    'x-browser:navigate': (async (action: XBrowserAction) => { await navigateXBrowser(action); return true }) as never,
+    'x-browser:switchTimeline': (async (tab: XTimelineTab) => { await switchXTimeline(tab); return true }) as never,
+    'x-browser:getConfig': (() => getXBrowserConfig()) as never,
+    'x-browser:setConfig': ((patch: Partial<XBrowserConfig>) => setXBrowserConfig(patch)) as never,
+    'x-browser:history': ((query: string) => listXReadingHistory(typeof query === 'string' ? query : '')) as never,
+    'x-browser:clearHistory': (() => clearXReadingHistory()) as never,
+    'x-browser:previewPost': ((url: unknown, token: unknown) =>
+      mainWindow && !mainWindow.isDestroyed() ? loadXPostPreview(mainWindow, url, token) : undefined) as never,
+    'x-browser:closePreview': closeXPostPreview as never,
+    'x-browser:showOriginal': ((url: unknown, token: string, bounds: XBrowserBounds) =>
+      mainWindow && !mainWindow.isDestroyed() ? showXOriginal(mainWindow, url, token, bounds) : false) as never,
+    'x-browser:closeOriginal': closeXOriginal as never,
+    'x-browser:blockPostAuthor': ((url: unknown) =>
+      mainWindow && !mainWindow.isDestroyed() ? openXPostBlock(mainWindow, url) : undefined) as never,
+    'x-browser:collectPost': collectXPost as never,
+    'x-browser:revealExport': ((directory: string) => {
+      if (directory === xDownloadDirectory()) return shell.openPath(directory)
+    }) as never,
+    'x-browser:localMute': ((handle: string, muted: boolean) => setXLocalMute(handle, Boolean(muted))) as never,
+    'x-browser:restorePost': ((id: string) => restoreXHiddenPost(id)) as never,
+    'x-browser:setTheme': ((theme: XThemeVars) => { setXBrowserTheme(theme); return true }) as never,
+    'x-browser:syncBookmarks': (async (incremental = true) => {
+      const r = await syncXBrowserBookmarks(Boolean(incremental), (p) => mainWindow?.webContents.send('x:progress', p))
       notifyRefresh()
       return r
     }) as never,
@@ -1077,11 +1153,12 @@ app.whenReady().then(() => {
   })
   // Dock 图标须在窗口创建前应用，macOS 冷启动时系统会先读取 bundle 原始 Icon，
   // 若 createWindow() 之后才 setIcon，Dock 可能已经展示默认图标并无法切回
-  applyLogo(getSetting('logo') ?? DEFAULT_LOGO)
+  const savedLogo = getSetting('logo')
+  if (savedLogo) {
+    try { void applyLogo(savedLogo, false) } catch { /* 旧版本的图标已移除 */ }
+  }
   // 2) 窗口先行：保证 UI 永远能打开；次级服务（ingest / scheduler）即便抛错也不再拖垮窗口
   createWindow()
-  // Windows 再次应用一次（窗口创建后会重设 Dock tile，兜底恢复用户选择）
-  applyLogo(getSetting('logo') ?? DEFAULT_LOGO)
   try { startIngestServer() } catch (e) { console.error('[ingest] failed:', (e as Error).message) }
   setSyncProgressListener((s) => {
     if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('sources:syncState', s)

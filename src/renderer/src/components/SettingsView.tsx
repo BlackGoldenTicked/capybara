@@ -464,7 +464,7 @@ function AppearanceTab() {
         <div className="src-head-row">
           <p className="src-label">应用图标</p>
         </div>
-        <p className="src-hint">切换应用在 Dock 中显示的图标（支持在 build/logos 中放置 1024×1024 PNG）。</p>
+        <p className="src-hint">在 macOS 上同时更新 Dock 和访达中的应用图标，退出后保留。</p>
         {logos.length === 0 ? (
           <p className="src-hint">暂无内置图标，请将 PNG 文件放入 build/logos 目录。</p>
         ) : (

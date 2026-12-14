@@ -143,7 +143,7 @@ function renderTweetText(
 export function resolveCardPhotos(item: ItemRow | Item, meta?: XCardMeta | null): string[] {
   if (meta?.photos && meta.photos.length > 0) return meta.photos
   const out: string[] = []
-  if (item.cover_path) out.push(`capybara-img://${item.cover_path}`)
+  if (item.cover_path) out.push(`cover://${item.cover_path}`)
   else if ('cover_url' in item && item.cover_url) out.push(item.cover_url)
   return out
 }
@@ -180,7 +180,11 @@ export function XCard({
     ? rawText.replace(/\s*https:\/\/t\.co\/[A-Za-z0-9]+$/g, '').trim()
     : rawText
 
-  const timeLabel = formatTweetTime(meta?.createdAt || item.published_at || item.fetched_at)
+  const timeLabel = formatTweetTime(item.published_at || meta?.createdAt)
+  const saved = item.x_bookmarked_at
+  const [videoFailed, setVideoFailed] = useState('')
+  const video = item.media_type === 'video' && item.media_url?.startsWith('https://video.twimg.com/') &&
+    /\.mp4(?:[?#]|$)/i.test(item.media_url) && videoFailed !== item.media_url
   const initial = (displayName.replace(/^@/, '')[0] || 'X').toUpperCase()
   const showAvatarImg = Boolean(meta?.avatar && !avatarFailed)
   const likeStr = formatCount(meta?.likeCount)
@@ -223,7 +227,9 @@ export function XCard({
             <div className="xc-sub-row">
               {handle && <span className="xc-handle">@{handle}</span>}
               {handle && timeLabel && <span className="xc-sep">·</span>}
-              {timeLabel && <span className="xc-time">{timeLabel}</span>}
+              <span className="xc-time" title={saved ? `按 X 书签顺序估算，约 ${new Date(saved).toLocaleString()} 收藏 · 发布于 ${timeLabel}` : '发帖时间'}>
+                {saved ? '约 ' + formatTweetTime(saved) + ' 收藏' : timeLabel}
+              </span>
             </div>
           </div>
         </div>
@@ -248,7 +254,16 @@ export function XCard({
       )}
 
       {/* 媒体画廊（1~4 张高清图） */}
-      {photos.length > 0 && (
+      {video ? (
+        <video controls playsInline preload="none" poster={item.cover_url || photos[0]}
+          src={item.media_url} onError={() => setVideoFailed(item.media_url)}
+          onClick={event => event.stopPropagation()} style={{ width: '100%', maxHeight: 360, borderRadius: 12 }} />
+      ) : item.media_type === 'video' ? (
+        <button className="xc-media-item" onClick={e => {
+          e.stopPropagation()
+          onOpenExternal(item.url, { x: e.clientX, y: e.clientY })
+        }}>在 X 查看视频</button>
+      ) : photos.length > 0 && (
         <div className={`xc-media xc-media-${Math.min(4, photos.length)}`}>
           {photos.slice(0, 4).map((src, idx) => (
             <button

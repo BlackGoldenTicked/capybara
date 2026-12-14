@@ -120,6 +120,7 @@ function BoardCanvasInner() {
   const [hoveredNodeId, setHoveredNodeId] = useState<number | null>(null)
   const [hoveredEdgeId, setHoveredEdgeId] = useState<string | null>(null)
   const [dropGroupId, setDropGroupId] = useState<number | null>(null)
+  const focusCardId = useStore((state) => state.boardFocusCardId)
   const [autoFocusCardId, setAutoFocusCardId] = useState<number | null>(null)
 
   // 拖拽状态全部放进 Ref：60fps 零多余 React 重渲染
@@ -199,10 +200,17 @@ function BoardCanvasInner() {
     redoStack.current = []
     syncUndoCounts()
     const t = setTimeout(() => {
-      try { rf.fitView({ padding: 0.16, duration: 220, maxZoom: 1.05 }) } catch { /* ignore */ }
+      const card = useStore.getState().cards.find((entry) => entry.id === focusCardId)
+      if (card) {
+        const size = estimateCardSize(card)
+        selectOnly([card.id])
+        void rf.setCenter(card.x + size.w / 2, card.y + size.h / 2, { zoom: 1, duration: 220 })
+      } else {
+        void rf.fitView({ padding: 0.16, duration: 220, maxZoom: 1.05 })
+      }
     }, 80)
     return () => clearTimeout(t)
-  }, [activeBoardId, rf])
+  }, [activeBoardId, focusCardId, rf, selectOnly])
 
   const board = boards.find((b) => b.id === activeBoardId)
 

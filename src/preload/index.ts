@@ -1,3 +1,4 @@
+import type { XBrowserState, XCollectionRequest, XLocalMuteChange, XPreviewRequest } from '../shared/x-browser'
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
 
 /**
@@ -23,6 +24,9 @@ const validChannels = [
   'github:config', 'github:saveConfig', 'github:verifyToken', 'github:clearStars',
   'github:fetchStars', 'github:fetchReadme', 'github:tokenStatus', 'github:setToken', 'twitter:importBookmarks', 'items:sourceCounts',
   'x:status', 'x:login', 'x:logout', 'x:importBookmarks', 'x:getCachedCards', 'x:fetchCard', 'x:cacheState', 'x:fetchBatch', 'x:markSynced',
+  'x-browser:attach', 'x-browser:setBounds', 'x-browser:setVisible', 'x-browser:navigate', 'x-browser:switchTimeline', 'x-browser:getConfig', 'x-browser:setConfig', 'x-browser:restorePost', 'x-browser:localMute', 'x-browser:setTheme', 'x-browser:syncBookmarks',
+  'x-browser:previewPost', 'x-browser:closePreview', 'x-browser:blockPostAuthor', 'x-browser:showOriginal', 'x-browser:closeOriginal',
+  'x-browser:history', 'x-browser:clearHistory', 'x-browser:collectPost', 'x-browser:revealExport',
   'feeds:importOpml',
   'feeds:listPage', 'feeds:count', 'feeds:validate',
   'discover:roles', 'discover:tags', 'discover:feeds', 'discover:add',
@@ -60,8 +64,9 @@ contextBridge.exposeInMainWorld('capybara', {
   },
   /** 订阅 X 登录/书签导入进度（设置页每次重挂载会重新订阅，先清掉旧监听避免堆积） */
   onXProgress: (cb: (progress: { phase: string; count: number }) => void) => {
-    ipcRenderer.removeAllListeners('x:progress')
-    ipcRenderer.on('x:progress', (_e, payload) => cb(payload))
+    const handler = (_e: unknown, payload: { phase: string; count: number }) => cb(payload)
+    ipcRenderer.on('x:progress', handler)
+    return () => ipcRenderer.removeListener('x:progress', handler)
   },
   /** 订阅主进程网络诊断日志（开发者模式开启时，应用内面板会显示） */
   onNetLog: (cb: (entry: unknown) => void) => {
@@ -72,6 +77,48 @@ contextBridge.exposeInMainWorld('capybara', {
     const handler = (_e: unknown, payload: { url: string; rel: string | null }) => cb(payload)
     ipcRenderer.on('bookmarks:thumbReady', handler)
     return () => ipcRenderer.removeListener('bookmarks:thumbReady', handler)
+  },
+  /** 订阅内嵌 X 浏览视图状态（URL、当前 Timeline、已屏蔽数量等） */
+  onXReaderColumns: (cb: (columns: 1 | 2) => void) => {
+    const handler = (_event: unknown, columns: 1 | 2) => cb(columns)
+    ipcRenderer.on('x-browser:readerConfig', handler)
+    return () => ipcRenderer.removeListener('x-browser:readerConfig', handler)
+  },
+  onXBrowserState: (cb: (state: XBrowserState) => void) => {
+    const handler = (_e: unknown, payload: XBrowserState) => cb(payload)
+    ipcRenderer.on('x-browser:state', handler)
+    return () => ipcRenderer.removeListener('x-browser:state', handler)
+  },
+  onXLocalMute: (cb: (change: XLocalMuteChange) => void) => {
+    const handler = (_e: unknown, change: XLocalMuteChange) => cb(change)
+    ipcRenderer.on('x-browser:localMute', handler)
+    return () => ipcRenderer.removeListener('x-browser:localMute', handler)
+  },
+  onXOriginalEvent: (cb: (token: string, failed: boolean) => void) => {
+    const close = (_e: unknown, token: string) => cb(token, false)
+    const failed = (_e: unknown, token: string) => cb(token, true)
+    ipcRenderer.on('x-browser:originalEscape', close)
+    ipcRenderer.on('x-browser:originalFailed', failed)
+    return () => {
+      ipcRenderer.removeListener('x-browser:originalEscape', close)
+      ipcRenderer.removeListener('x-browser:originalFailed', failed)
+    }
+  },
+  onXPreviewImage: (cb: (request: XPreviewRequest) => void) => {
+    const handler = (_e: unknown, request: XPreviewRequest) => cb(request)
+    ipcRenderer.on('x-browser:previewImage', handler)
+    return () => ipcRenderer.removeListener('x-browser:previewImage', handler)
+  },
+  onXCollect: (cb: (request: XCollectionRequest) => void) => {
+    const handler = (_e: unknown, request: XCollectionRequest) => cb(request)
+    ipcRenderer.on('x-browser:collect', handler)
+    return () => ipcRenderer.removeListener('x-browser:collect', handler)
+  },
+  /** 订阅在 X 时间线中收藏推文后自动导入书签的通知 */
+  onXBookmarkAdded: (cb: (payload: { added: number; handle?: string; batch?: boolean }) => void) => {
+    const handler = (_e: unknown, payload: { added: number; handle?: string; batch?: boolean }) => cb(payload)
+    ipcRenderer.on('x-browser:bookmarkAdded', handler)
+    return () => ipcRenderer.removeListener('x-browser:bookmarkAdded', handler)
   },
   /** 在隔离渲染进程中拿到 <input type=file> 选择的真实磁盘路径，供主进程拷贝附件 */
   getPathForFile: (file: File): string => webUtils.getPathForFile(file)

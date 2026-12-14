@@ -15,7 +15,10 @@ export default defineConfig({
     plugins: [externalizeDepsPlugin()],
     build: {
       lib: {
-        entry: resolve(__dirname, 'src/preload/index.ts')
+        entry: {
+          index: resolve(__dirname, 'src/preload/index.ts'),
+          'x-timeline': resolve(__dirname, 'src/preload/x-timeline.ts')
+        }
       }
     }
   },

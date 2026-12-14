@@ -162,17 +162,44 @@ export function markXSyncComplete(total: number): void {
 
 type FetchResult = { meta: XCardMeta | null; failed: boolean }
 
+function fetchSyndication(id: string): Promise<Response> {
+  const token = syndicationToken(id)
+  const url = `https://cdn.syndication.twimg.com/tweet-result?id=${encodeURIComponent(id)}&lang=zh-cn&token=${encodeURIComponent(token)}`
+  return fetch(url, {
+    headers: {
+      'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+      Accept: 'application/json'
+    },
+    signal: AbortSignal.timeout(10_000)
+  })
+}
+
+export async function fetchXPublicVideoSources(id: string): Promise<string[]> {
+  try {
+    const response = await fetchSyndication(id)
+    if (!response.ok) return []
+    const data = await response.json() as {
+      mediaDetails?: Array<{ video_info?: { variants?: Array<{ url?: string; bitrate?: number }> } }>
+      video?: { variants?: Array<{ src?: string; url?: string; type?: string }> }
+    }
+    const fromMedia = (data.mediaDetails || []).flatMap((media) => {
+      const variants = media.video_info?.variants || []
+      const mp4 = variants.filter((variant) => variant.url?.includes('.mp4')).sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0))
+      const url = mp4[0]?.url || variants.find((variant) => variant.url?.includes('.m3u8'))?.url
+      return url ? [url] : []
+    })
+    if (fromMedia.length) return fromMedia
+    const variants = (data.video?.variants || []).map((variant) => variant.src || variant.url || '').filter(Boolean)
+    const url = variants.find((entry) => entry.includes('.mp4')) || variants.find((entry) => entry.includes('.m3u8'))
+    return url ? [url] : []
+  } catch {
+    return []
+  }
+}
+
 async function fetchOne(id: string): Promise<FetchResult> {
   try {
-    const token = syndicationToken(id)
-    const url = `https://cdn.syndication.twimg.com/tweet-result?id=${encodeURIComponent(id)}&lang=zh-cn&token=${encodeURIComponent(token)}`
-    const res = await fetch(url, {
-      headers: {
-        'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
-        Accept: 'application/json'
-      },
-      signal: AbortSignal.timeout(10_000)
-    })
+    const res = await fetchSyndication(id)
     // 404 / 403 / 410：删帖、受限账号、私密推文 → 确定性失败
     if (res.status === 404 || res.status === 403 || res.status === 410) return { meta: null, failed: true }
     // 429 / 5xx：瞬时错误，不记录失败，下次再试

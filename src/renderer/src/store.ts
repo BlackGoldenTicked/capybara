@@ -30,6 +30,7 @@ interface State {
   quickAddOpen: boolean
   cmdkOpen: boolean
   activeBoardId: number | null
+  boardFocusCardId: number | null
   activeSourceType: string | null
   activeFeed: string | null
   cards: Card[]
@@ -94,7 +95,7 @@ interface State {
   openInBrowser: (url: string, origin?: { x: number; y: number }) => void
   deleteItem: (id: number) => Promise<void>
   toggleRead: (id: number) => Promise<void>
-  openBoard: (id: number) => Promise<void>
+  openBoard: (id: number, focusCardId?: number) => Promise<void>
   createBoard: () => Promise<void>
   addRefCard: (itemId: number, x: number, y: number) => void
   addCard: (partial: Partial<Card> & { _sourcePath?: string }) => Promise<Card>
@@ -164,7 +165,9 @@ export const useStore = create<State>((set, get) => ({
   setSyncState: (syncState) => set({ syncState }),
   quickAddOpen: false,
   cmdkOpen: false,
-  activeBoardId: null, activeSourceType: null, activeFeed: null, cards: [], links: [], toast: '', toastAction: null, zenMode: false,
+  activeBoardId: null,
+  boardFocusCardId: null,
+  activeSourceType: null, activeFeed: null, cards: [], links: [], toast: '', toastAction: null, zenMode: false,
   ghSyncing: false, ghSyncError: '',
 
   bookmarkTree: [], bookmarkLoading: false, activeBookmarkFolderId: null, activeBookmarkLink: null, bookmarkRandomLink: null, aiClassifying: false,
@@ -393,16 +396,16 @@ export const useStore = create<State>((set, get) => ({
     if (get().view === 'rss' && next) void get().load()
   },
 
-  openBoard: async (id) => {
+  openBoard: async (id, focusCardId) => {
     const [cards, links] = await Promise.all([
       window.capybara.invoke('boards:cards', id) as Promise<Card[]>,
       window.capybara.invoke('boards:links', id) as Promise<BoardLink[]>
     ])
-    set({ activeBoardId: id, cards, links, screen: 'board' })
+    set({ activeBoardId: id, boardFocusCardId: focusCardId ?? null, cards, links, screen: 'board' })
   },
   createBoard: async () => {
     const b = await window.capybara.invoke('boards:create', '未命名白板') as Board
-    set({ activeBoardId: b.id, cards: [], links: [], screen: 'board' })
+    set({ activeBoardId: b.id, boardFocusCardId: null, cards: [], links: [], screen: 'board' })
     await get().loadBoards()
   },
   addRefCard: (itemId, x?, y?) => {
@@ -643,10 +646,15 @@ export const useStore = create<State>((set, get) => ({
     set({ menuPaletteId: id })
     playSound('style')
   },
-  setLogo: (id) => {
-    void window.capybara.invoke('app:setLogo', id)
-    set({ logo: id })
-    playSound('style')
+  setLogo: async (id) => {
+    try {
+      const saved = await window.capybara.invoke('app:setLogo', id)
+      set({ logo: id })
+      playSound('style')
+      if (!saved) get().showToast('已更新运行中的图标。无法保存退出后的图标，请检查应用写入权限。')
+    } catch {
+      get().showToast('图标切换失败，请重新选择')
+    }
   },
   setSettingsTab: (t) => set({ settingsTab: t }),
   openSettings: (tab) => {

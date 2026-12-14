@@ -99,7 +99,7 @@ export function Sidebar({ collapsed = false, style, dragging = false }: {
             {ghSyncing ? <Icon name="refresh" size={19} className="spin" style={icoStyle('github')} /> : <Icon name="github" size={19} style={icoStyle('github')} />}
           </span>
         </button>
-        <button className={`rail-btn ${screen === 'library' && activeSourceType === 'x_bookmark' ? 'active' : ''}`} title={`X 书签（${sourceCounts['x_bookmark'] || 0}）`} {...pressBtn(() => setSourceType('x_bookmark'))}>
+        <button className={`rail-btn ${screen === 'library' && activeSourceType === 'x_bookmark' ? 'active' : ''}`} title={`X（${sourceCounts['x_bookmark'] || 0}）`} {...pressBtn(() => setSourceType('x_bookmark'))}>
           <span className="rail-icon"><Icon name="twitter" size={19} style={icoStyle('twitter')} /></span>
         </button>
         <button className={`rail-btn ${screen === 'bookmarks' ? 'active' : ''}`} title="浏览器收藏夹" {...pressBtn(() => setScreen('bookmarks'))}>
@@ -164,7 +164,7 @@ export function Sidebar({ collapsed = false, style, dragging = false }: {
           {...press(() => setSourceType('x_bookmark'))}
           onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setSourceType('x_bookmark') } }}>
           <span className="side-ico"><Icon name="twitter" size={16} style={icoStyle('twitter')} /></span>
-          <span>X 书签</span>
+          <span>X</span>
           <span className="count">{sourceCounts['x_bookmark'] || ''}</span>
         </div>
 

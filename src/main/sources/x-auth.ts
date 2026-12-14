@@ -1,22 +1,19 @@
 import { app, BrowserWindow, session } from 'electron'
-import { upsertItem, storeCover, getSetting, setSetting } from '../db'
+import { readBookmarks } from './x-bookmarks'
+import { getDb, upsertItem, storeCover, getSetting, setSetting } from '../db'
 
 /**
  * X（Twitter）登录会话 + 书签导入：
  * - 登录走 Electron 内置窗口（独立持久化分区 persist:capybara-x），会话只保存在本机，
  *   不接触 X 官方付费 API，也不需要用户粘贴任何 Token。
- * - 登录成功后从书签页滚动收集推文（DOM 提取），归一化为 x_bookmark 条目入库。
+ * - 登录成功后读取原生书签页的分页数据，归一化为 x_bookmark 条目入库。
  * 说明：X 书签没有免费的官方开放接口，此路径依赖页面结构，X 改版时可能需要调整选择器。
  */
 
-const PARTITION = 'persist:capybara-x'
+export const X_PARTITION = 'persist:capybara-x'
 const LOGIN_URL = 'https://x.com/i/flow/login'
 const HOME_URL = 'https://x.com/home'
-const BOOKMARKS_URL = 'https://x.com/i/bookmarks'
-/** 导入上限：滚动轮次 / 条目数 / 连续无新增轮次 */
-const MAX_ROUNDS = 80
 const MAX_ITEMS = 1500
-const IDLE_ROUNDS = 4
 const LOGIN_TIMEOUT_MS = 5 * 60 * 1000
 
 export interface XProgress {
@@ -26,28 +23,52 @@ export interface XProgress {
 }
 
 /** 页面内提取到的单条书签 */
-interface XTweet {
+export interface XTweet {
   url: string
   handle: string
   name: string
   text: string
   created_at: string
   cover: string
+  video?: string
+  rank?: string
+  savedAt?: string
 }
 
 let xWindow: BrowserWindow | null = null
 let busy = false
 
+export function isXBusy(): boolean {
+  return busy
+}
+
+export function parseXTweet(raw: unknown): XTweet | undefined {
+  if (!raw || typeof raw !== 'object') return
+  const fields = Object.fromEntries(Object.entries(raw))
+  const { url, handle, name, text, created_at, cover } = fields
+  if (typeof url !== 'string' || typeof handle !== 'string' ||
+      typeof name !== 'string' || typeof text !== 'string' ||
+      typeof created_at !== 'string' || typeof cover !== 'string') return
+  if (!/^[a-z0-9_]{1,15}$/i.test(handle)) return
+  const match = /^https:\/\/x\.com\/([a-z0-9_]+)\/status\/(\d+)$/i.exec(url)
+  if (!match || match[1].toLowerCase() !== handle.toLowerCase()) return
+  const coverUrl = URL.parse(cover)
+  return {
+    url, handle, name, text, created_at,
+    cover: coverUrl?.origin === 'https://pbs.twimg.com' ? coverUrl.href : ''
+  }
+}
+
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
 
 function xSession() {
-  return session.fromPartition(PARTITION)
+  return session.fromPartition(X_PARTITION)
 }
 
 /** 判断是否已登录：X 在登录成功后写入 auth_token cookie */
 async function authToken(): Promise<string> {
   try {
-    const list = await xSession().cookies.get({ name: 'auth_token' })
+    const list = await xSession().cookies.get({ url: 'https://x.com', name: 'auth_token' })
     return list.find((c) => c.value)?.value ?? ''
   } catch {
     return ''
@@ -83,7 +104,7 @@ function ensureWindow(show = false): BrowserWindow {
     title: '登录 X',
     autoHideMenuBar: true,
     webPreferences: {
-      partition: PARTITION,
+      partition: X_PARTITION,
       contextIsolation: true,
       nodeIntegration: false,
       backgroundThrottling: false
@@ -135,71 +156,6 @@ async function readHandle(win: BrowserWindow): Promise<string> {
   }
 }
 
-/** 页面内提取当前已渲染的推文（虚拟列表，因此每轮滚动后重复提取并去重） */
-const EXTRACT_JS = `(() => {
-  const out = []
-  const seen = new Set()
-  document.querySelectorAll('article[data-testid="tweet"]').forEach((a) => {
-    // 以 <time> 所在的链接为准：即本条书签自身的推文，避免取到引用/转推里的链接
-    const timeEl = a.querySelector('time')
-    const link = (timeEl && timeEl.closest('a')) || a.querySelector('a[href*="/status/"]')
-    if (!link) return
-    const m = (link.getAttribute('href') || '').match(/^\\/([A-Za-z0-9_]+)\\/status\\/(\\d+)/)
-    if (!m) return
-    const url = 'https://x.com/' + m[1] + '/status/' + m[2]
-    if (seen.has(url)) return
-    seen.add(url)
-    const textEl = a.querySelector('[data-testid="tweetText"]')
-    const nameEl = a.querySelector('[data-testid="User-Name"]')
-    const imgEl = a.querySelector('img[src*="pbs.twimg.com/media"]')
-      || a.querySelector('img[src*="pbs.twimg.com/ext_tw_video_thumb"]')
-      || a.querySelector('img[src*="pbs.twimg.com/amplify_video_thumb"]')
-    out.push({
-      url,
-      handle: m[1],
-      name: nameEl ? (nameEl.innerText || '').split('\\n')[0] : '',
-      text: textEl ? (textEl.innerText || '') : '',
-      created_at: timeEl ? (timeEl.getAttribute('datetime') || '') : '',
-      cover: imgEl ? (imgEl.getAttribute('src') || '') : ''
-    })
-  })
-  return out
-})()`
-
-async function extract(win: BrowserWindow): Promise<XTweet[]> {
-  try {
-    const list = await win.webContents.executeJavaScript(EXTRACT_JS)
-    return Array.isArray(list) ? (list as XTweet[]) : []
-  } catch {
-    return []
-  }
-}
-
-/** 书签为空时 X 展示的空状态文案（命中即视为「没有书签」而非加载失败） */
-const EMPTY_JS = `(() => {
-  const t = document.body.innerText || ''
-  return /Save posts for later|还没有任何书签|尚无书签/.test(t)
-})()`
-
-/** 等待书签页首屏渲染出推文（最多 25 秒） */
-async function waitForTweets(win: BrowserWindow): Promise<void> {
-  const deadline = Date.now() + 25_000
-  while (Date.now() < deadline) {
-    if (win.isDestroyed()) throw new Error('登录窗口已关闭')
-    const list = await extract(win)
-    if (list.length > 0) return
-    // 空书签：直接结束，不算失败
-    try {
-      if (await win.webContents.executeJavaScript(EMPTY_JS)) return
-    } catch { /* 页面切换期间忽略 */ }
-    // 未登录时 X 会跳回首页/登录页，提示用户重新登录
-    const url = win.webContents.getURL()
-    if (/\/i\/flow\/login|\/login/.test(url)) throw new Error('X 登录状态已失效，请重新登录')
-    await sleep(800)
-  }
-  throw new Error('书签页未加载出内容，请稍后重试')
-}
-
 /** 内部登录流程（不加锁，供 loginX / importXBookmarks 复用） */
 async function doLogin(onProgress?: (p: XProgress) => void): Promise<{ handle: string }> {
   if (await authToken()) return { handle: getSetting('x_handle') || '' }
@@ -221,16 +177,32 @@ async function doLogin(onProgress?: (p: XProgress) => void): Promise<{ handle: s
   }
 }
 
-/** 单条书签写库：正文即标题来源，媒体图作为封面 */
-function saveTweets(items: XTweet[]): number {
+/** 单条/批量书签写库：正文即标题来源，媒体图作为封面 */
+export function saveXTweets(items: XTweet[]): number {
+  return writeBookmarks(items).added
+}
+
+function writeBookmarks(items: XTweet[]) {
   let added = 0
-  for (const t of items) {    const text = (t.text || '').trim()
+  let updated = 0
+  const db = getDb()
+  const byPost = db.prepare(`SELECT id,url FROM items WHERE source_type='x_bookmark'
+    AND (url = ? OR url LIKE ?) ORDER BY url = ? DESC LIMIT 1`)
+  const updateRank = db.prepare(`UPDATE items SET x_bookmark_rank=?, x_bookmarked_at=?
+    WHERE id=? AND (x_bookmark_rank IS NOT ? OR x_bookmarked_at IS NOT ?)`)
+
+  for (const t of items) {
+    const text = (t.text || '').trim()
     const firstLine = text.split('\n').find((l) => l.trim()) ?? ''
     const title = firstLine.length > 80 ? firstLine.slice(0, 80) + '…' : (firstLine || `@${t.handle} 的推文`)
     const html = text
       ? text.split(/\n+/).map((p) => `<p>${p.replace(/[<>&]/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;' }[c] ?? c))}</p>`).join('')
       : ''
-    const { id, changed } = upsertItem({
+    const postId = t.url.split('/').pop()
+    const existing = byPost.get(t.url, '%/status/' + postId, t.url)
+    // Preserve local status, board links and item identity after a handle change.
+    if (existing && existing.url !== t.url) db.prepare('UPDATE items SET url=? WHERE id=?').run(t.url, existing.id)
+    const { id, inserted, changed } = upsertItem({
       source_type: 'x_bookmark',
       source_name: 'Twitter 书签',
       url: t.url,
@@ -239,21 +211,27 @@ function saveTweets(items: XTweet[]): number {
       summary: text,
       content_text: text,
       content_html: html,
-      cover_url: t.cover || '',
-      published_at: t.created_at || new Date().toISOString()
+      cover_url: t.cover || undefined,
+      published_at: t.created_at || undefined,
+      ...(t.video !== undefined ? { kind: 'video' as const, media_type: 'video' as const, media_url: t.video } : {})
     })
-    if (changed) {
+    const rank = t.rank || (inserted ? (BigInt(Date.now()) << 20n).toString().padStart(22, '0') : '')
+    const saved = t.savedAt || null
+    const ranked = rank && updateRank.run(rank, saved, id, rank, saved).changes
+    if (!inserted && (changed || ranked)) updated++
+    if (inserted) {
       added++
       // 封面本地化：首轮导入可达上千条，仅前 150 条下载封面，避免长时间占用网络
       if (t.cover && added <= 150) void storeCover(id, t.cover)
     }
   }
-  return added
+  return { added, updated }
 }
 
 /** 查询登录状态（供设置页展示，不回传任何凭据） */
 export async function xStatus(): Promise<{ loggedIn: boolean; handle: string }> {
-  return { loggedIn: Boolean(await authToken()), handle: getSetting('x_handle') || '' }
+  const loggedIn = Boolean(await authToken())
+  return { loggedIn, handle: loggedIn ? getSetting('x_handle') || '' : '' }
 }
 
 /** 仅登录（不导入数据）：登录成功后关闭登录窗口并自动回到 App */
@@ -271,9 +249,13 @@ export async function loginX(onProgress?: (p: XProgress) => void): Promise<{ han
 
 /** 退出登录：清空该分区的全部会话数据 */
 export async function logoutX(): Promise<{ ok: boolean }> {
+  if (busy) throw new Error('X 登录或导入正在进行中，请稍候')
+  busy = true
   try {
     await xSession().clearStorageData()
-  } catch { /* 清理失败不阻塞 */ }
+  } finally {
+    busy = false
+  }
   setSetting('x_handle', '')
   if (xWindow && !xWindow.isDestroyed()) xWindow.close()
   return { ok: true }
@@ -284,41 +266,58 @@ export async function logoutX(): Promise<{ ok: boolean }> {
  * 返回 { added, total }；total 为本次收集到的书签条数。
  */
 export async function importXBookmarks(
-  onProgress?: (p: XProgress) => void
-): Promise<{ added: number; total: number }> {
+  onProgress?: (p: XProgress) => void,
+  opts?: { incremental?: boolean; silent?: boolean }
+) {
   if (busy) throw new Error('X 登录或导入正在进行中，请稍候')
   busy = true
   try {
-    await doLogin(onProgress)
+    if (opts?.silent) {
+      // 静默增量模式：仅在已登录时运行，不弹窗打扰用户
+      if (!(await authToken())) throw new Error('请登录 X 后同步书签')
+    } else {
+      await doLogin(onProgress)
+    }
     // 登录后已在主 App 前台，使用隐藏窗口在后台静默抓取书签，不打断用户
     const win = ensureWindow(false)
     if (win.isVisible()) win.hide()
-    focusAppWindow()
+    if (!opts?.silent) focusAppWindow()
     onProgress?.({ phase: 'loading', count: 0 })
-    await load(win, BOOKMARKS_URL)
-    await waitForTweets(win)
-
-    const collected = new Map<string, XTweet>()
-    let idle = 0
-    for (let round = 0; round < MAX_ROUNDS && collected.size < MAX_ITEMS && idle < IDLE_ROUNDS; round++) {
-      if (win.isDestroyed()) throw new Error('窗口已关闭，导入中止')
-      const batch = await extract(win)
-      const before = collected.size
-      for (const t of batch) if (t?.url && !collected.has(t.url)) collected.set(t.url, t)
-      idle = collected.size > before ? 0 : idle + 1
-      onProgress?.({ phase: 'scroll', count: collected.size })
-      try {
-        await win.webContents.executeJavaScript('window.scrollBy(0, Math.round(window.innerHeight * 1.5)); true')
-      } catch { /* 页面切换期间滚动失败忽略 */ }
-      await sleep(900)
+    const seen = new Set<string>()
+    let added = 0, updated = 0, videos = 0, knownPages = 0
+    let warning = ''
+    try {
+      await readBookmarks(win.webContents, ({ rows, older }) => {
+        const batch: XTweet[] = []
+        for (const { post, rank, savedAt } of rows) {
+          if (seen.has(post.id) || seen.size >= MAX_ITEMS) continue
+          seen.add(post.id)
+          const video = post.media.find(m => m.kind === 'video')
+          if (video) videos++
+          batch.push({
+            url: post.url, handle: post.handle, name: post.name, text: post.text,
+            created_at: post.publishedAt, rank, savedAt,
+            cover: video?.preview || post.media.find(m => m.preview)?.preview || '',
+            video: video?.url
+          })
+        }
+        const result = writeBookmarks(batch)
+        added += result.added
+        updated += result.updated
+        knownPages = result.added || result.updated ? 0 : knownPages + 1
+        onProgress?.({ phase: 'scroll', count: seen.size })
+        if (seen.size >= MAX_ITEMS && older) warning = '已达到本次同步上限'
+        return !warning && (!opts?.incremental || knownPages < 2)
+      })
+    } catch (error) {
+      if (!seen.size) throw error
+      warning = error instanceof Error ? error.message : '同步中断'
     }
-
-    onProgress?.({ phase: 'saving', count: collected.size })
-    const added = saveTweets([...collected.values()])
-    return { added, total: collected.size }
+    onProgress?.({ phase: 'saving', count: seen.size })
+    return { added, updated, videos, warning, total: seen.size }
   } finally {
     if (xWindow && !xWindow.isDestroyed()) xWindow.close()
-    focusAppWindow()
+    if (!opts?.silent) focusAppWindow()
     busy = false
   }
 }

@@ -14,7 +14,7 @@ import {
   Minus, X, Pencil, EyeOff, Eye, Bookmark, Send, Maximize,
   Tag, Trash2, Check, ExternalLink, ChevronDown, ChevronRight,
   Upload, BookOpen, Palette, Music, Keyboard, Undo2, Info, Activity,
-  List, Rows3, Podcast, Film, PanelLeftClose, PanelLeftOpen, Heart, Sparkles, Star,
+  List, Rows3, Podcast, Film, PanelLeftClose, PanelLeftOpen, Heart, Sparkles,
   AlignStartVertical, AlignEndVertical, AlignStartHorizontal, AlignEndHorizontal, AlignHorizontalSpaceAround, AlignVerticalSpaceAround,
   Frame, Folder, Shuffle, ArrowLeft,
   type LucideProps

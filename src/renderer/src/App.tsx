@@ -8,7 +8,7 @@ import { CommandSearch } from './components/CommandSearch'
 import { BoardView } from './components/BoardView'
 import { SettingsView } from './components/SettingsView'
 import { BookmarkView } from './components/BookmarkView'
-import { XCanvasView } from './components/XCanvasView'
+import { XHubView } from './components/XHubView'
 import { Icon } from './components/icons'
 import { pressBtn } from './lib/press'
 import { playSound, primeAudio } from './lib/sound'
@@ -88,6 +88,7 @@ export default function App() {
   // Cmd+K / Ctrl+K：弹出全局搜索
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || document.querySelector('dialog:modal')) return
       if ((e.metaKey || e.ctrlKey) && e.key === 'k') {
         e.preventDefault()
         setCmdkOpen(true)
@@ -132,6 +133,8 @@ export default function App() {
     }
 
     const onKey = (e: KeyboardEvent) => {
+      // Let the topmost native dialog own Escape, including nested collection dialogs.
+      if (e.defaultPrevented || document.querySelector('dialog:modal')) return
       const target = e.target as HTMLElement
       const typing = target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable
 
@@ -274,7 +277,7 @@ export default function App() {
         <div className="content">
           <ErrorBoundary>
             {screen === 'library' && activeSourceType === 'x_bookmark' && (
-              <XCanvasView />
+              <XHubView />
             )}
             {screen === 'library' && activeSourceType !== 'x_bookmark' && (
               <>

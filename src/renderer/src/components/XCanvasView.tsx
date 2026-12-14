@@ -17,7 +17,7 @@ import { XCard, resolveCardPhotos } from './XCard'
 import { Icon } from './icons'
 import { XCanvasMasonry } from './XCanvasMasonry'
 
-type FilterKind = 'all' | 'media' | 'favorite' | 'later'
+type FilterKind = 'video' | 'all' | 'media' | 'favorite' | 'later'
 type DensityKind = 'auto' | '3' | '4'
 
 interface XCacheState {
@@ -44,7 +44,7 @@ function loadSavedDensity(): DensityKind {
   return 'auto'
 }
 
-export function XCanvasView() {
+export function XCanvasView({ revision = 0 }: { revision?: number }) {
   const { xCount, openInBrowser, setStatus, deleteItem, importTwitterBookmarks, openSettings, loadBoards, showToast } =
     useStore(useShallow((state) => ({
       xCount: state.sourceCounts.x_bookmark ?? 0,
@@ -114,7 +114,7 @@ export function XCanvasView() {
     }
     void load()
     return () => { cancelled = true }
-  }, [showToast, xCount])
+  }, [showToast, xCount, revision])
 
   useEffect(() => () => {
     currentEnrichment.current?.abort()
@@ -212,7 +212,8 @@ export function XCanvasView() {
 
       if (filter === 'favorite' && item.status !== 'favorite') return false
       if (filter === 'later' && item.status !== 'later') return false
-      if (filter === 'media' && resolveCardPhotos(item, meta).length === 0) return false
+      if (filter === 'video' && item.media_type !== 'video') return false
+      if (filter === 'media' && (item.media_type === 'video' || resolveCardPhotos(item, meta).length === 0)) return false
 
       if (q) {
         const hay = [
@@ -319,6 +320,7 @@ export function XCanvasView() {
             {([
               ['all', '全部'],
               ['media', '含图片'],
+              ['video', '视频'],
               ['favorite', '标星收藏'],
               ['later', '稍后读']
             ] as Array<[FilterKind, string]>).map(([k, label]) => (
